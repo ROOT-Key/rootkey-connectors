@@ -9,7 +9,7 @@ Deploys a serverless integration into your Cloudflare account. A Cloudflare Work
 | Resource | Purpose |
 |---|---|
 | `cloudflare_workers_script` | The connector itself (TypeScript bundled to ESM, deployed as a Workers module). |
-| `cloudflare_workers_secret` | Stores the ROOTKey Connector API Key — encrypted at rest, never visible in plaintext after creation. |
+| `secret_text` binding of the Worker script | Stores the ROOTKey Connector API Key as a Workers Secret — encrypted at rest, never visible in plaintext after creation. |
 | `cloudflare_queue` (×2) | One main events queue + one dead-letter queue. R2 publishes object-created events to the main queue; the Worker consumes from it. |
 | `cloudflare_queue_consumer` | Binds the Worker as the consumer of the events queue with `max_retries = 5` and the DLQ as the failure destination. |
 | `cloudflare_r2_bucket_event_notification` | The R2-side trigger: routes `PutObject`, `CompleteMultipartUpload`, and `CopyObject` events from the bucket into the queue. Supports server-side prefix filtering. |
@@ -37,7 +37,7 @@ The architecture is intentionally simpler than the AWS/Azure equivalents because
 
 ## Security considerations
 
-- **Secret in a Workers Secret, not in code.** The ROOTKey API key is stored as a `cloudflare_workers_secret`, encrypted at rest. After creation it cannot be read back through the dashboard or API — only mutated via `terraform apply` with a new value.
+- **Secret in a Workers Secret, not in code.** The ROOTKey API key is stored as a Workers Secret (a `secret_text` binding of the script), encrypted at rest. After creation it cannot be read back through the dashboard or API — only mutated via `terraform apply` with a new value.
 - **HTTPS-only.** The module rejects non-`https://` ROOTKey API URLs at plan time. The R2 binding read is in-cluster (no HTTP egress involved).
 - **No outbound from R2 → Worker.** Cloudflare bills $0/GB for the R2 → Worker read path — both the security and cost story for large files are stronger than the equivalent AWS S3 → Lambda flow.
 - **Bucket scope, not account scope.** The R2 binding is scoped to a single bucket. If the Worker is ever compromised, the blast radius is one bucket — not the customer's whole R2 footprint.
@@ -114,7 +114,7 @@ module "rootkey_r2_connector" {
 | `rootkey_api_url` | string | no | `"https://api.rootkey.ai"` | ROOTKey API base URL. Must use `https://`. |
 | `prefix` | string | no | `""` | R2 key prefix filter. Empty = entire bucket. |
 | `max_file_size_bytes` | number | no | `524288000` (500 MiB) | Files larger than this are skipped with a structured log marker. |
-| `tags` | map(string) | no | `{}` | Tags applied to the Worker script. |
+| `tags` | map(string) | no | `{}` | Deprecated and ignored: the Cloudflare provider v5 does not accept tags on a Worker script. |
 
 ## Outputs
 
