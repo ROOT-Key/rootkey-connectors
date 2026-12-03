@@ -28,6 +28,9 @@ jobs:
           - name: r2 worker
             slug: r2-worker
             path: r2/worker
+          - name: postgres agent
+            slug: postgres-agent
+            path: postgres/agent
 
     defaults:
       run:

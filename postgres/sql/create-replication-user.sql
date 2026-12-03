@@ -1,0 +1,115 @@
+-- ROOTKey PostgreSQL connector — what CAPTURE_MODE=logical needs, in addition
+-- to create-connector-user.sql. Run as a superuser, connected to the database
+-- that holds the tables. Read it before running: unlike the default mode, this
+-- one relies on a server setting and creates objects in your database.
+--
+-- ────────────────────────────────────────────────────────────────────────────
+-- 1. Prerequisites
+-- ────────────────────────────────────────────────────────────────────────────
+--
+-- a) PostgreSQL 13 or later, and the connector must reach the PRIMARY (logical
+--    decoding does not run on a standby the connector could use).
+--
+-- b) wal_level = logical. Check with:
+--
+--      SHOW wal_level;
+--
+--    Changing it needs a restart (postgresql.conf, or ALTER SYSTEM SET
+--    wal_level = logical). It adds a small amount of WAL to every UPDATE and
+--    DELETE. On managed services it is a parameter: rds.logical_replication = 1
+--    (Amazon RDS / Aurora), cloudsql.logical_decoding = on (Cloud SQL),
+--    "logical" WAL level (Azure).
+--
+--    max_replication_slots and max_wal_senders must each have one slot free
+--    (the defaults, 10, are enough).
+--
+-- c) STRONGLY recommended — bound the WAL a slot may retain:
+--
+--      ALTER SYSTEM SET max_slot_wal_keep_size = '20GB';   -- pick your budget
+--      SELECT pg_reload_conf();
+--
+--    A replication slot makes PostgreSQL keep every WAL segment the connector
+--    has not confirmed yet. While the connector runs that is a few seconds of
+--    WAL. If it is stopped, or cannot reach ROOTKey, the WAL accumulates in
+--    pg_wal WITHOUT LIMIT by default (max_slot_wal_keep_size = -1) and a full
+--    disk stops the database. With a limit, PostgreSQL instead invalidates the
+--    slot once it falls that far behind; the connector notices
+--    (rootkey.postgres.replication_gap), creates a new slot and reads the
+--    tables again in full — a slower catch-up instead of an outage.
+--
+--    Monitor it either way:
+--
+--      SELECT slot_name, active, wal_status,
+--             pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+--        FROM pg_replication_slots;
+--
+--    If you retire the connector, DROP THE SLOT (section 4) — an abandoned
+--    slot retains WAL forever.
+--
+-- ────────────────────────────────────────────────────────────────────────────
+-- 2. The role
+-- ────────────────────────────────────────────────────────────────────────────
+--
+-- Reading a replication slot needs the REPLICATION attribute. It does not let
+-- the role read any table by itself — the SELECT grants of
+-- create-connector-user.sql still decide that — but it does let it create and
+-- drop replication slots and read the changes of the published tables.
+--
+-- Simplest: give the attribute to the connector role itself.
+
+ALTER ROLE rootkey_connector REPLICATION;
+
+-- On managed services where ALTER ROLE … REPLICATION is not available:
+--   GRANT rds_replication TO rootkey_connector;            -- Amazon RDS / Aurora
+--   ALTER ROLE rootkey_connector REPLICATION;              -- Cloud SQL (as cloudsqlsuperuser)
+--
+-- To keep the two duties apart instead, create a second role with REPLICATION
+-- and no table privileges, and give it to the connector as
+-- POSTGRES_REPLICATION_USER / POSTGRES_REPLICATION_PASSWORD:
+--
+--   CREATE ROLE rootkey_replication LOGIN REPLICATION PASSWORD '…';
+--   GRANT CONNECT ON DATABASE appdb TO rootkey_replication;
+--
+-- No "replication" line is needed in pg_hba.conf: the connector reads the slot
+-- over an ordinary SQL connection to the database.
+--
+-- The slot functions must run on a writable session; the read-only default
+-- set in create-connector-user.sql does not get in their way.
+--
+-- ────────────────────────────────────────────────────────────────────────────
+-- 3. The publication
+-- ────────────────────────────────────────────────────────────────────────────
+--
+-- The list of tables whose changes are decoded for the connector: exactly the
+-- tables of POSTGRES_TABLES. The connector never creates or alters it, and it
+-- refuses to start when a configured table is missing from it.
+--
+-- publish_via_partition_root makes a partitioned table's changes appear under
+-- the table's own name; it has no effect on ordinary tables.
+
+CREATE PUBLICATION rootkey_connector
+  FOR TABLE public.orders -- , public.invoices
+  WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true);
+
+-- Later, to protect one more table:
+--   ALTER PUBLICATION rootkey_connector ADD TABLE public.invoices;
+--
+-- Every published table needs a way for the WAL to name the row an UPDATE or
+-- DELETE touched. A PRIMARY KEY is that by default. For a table without one:
+--
+--   ALTER TABLE public.audit_log REPLICA IDENTITY FULL;
+--
+-- (and name its key in keyColumns). REPLICA IDENTITY NOTHING is refused.
+--
+-- The replication slot itself (REPLICATION_SLOT, default "rootkey_connector")
+-- is created by the connector on its first cycle, before it reads the tables.
+-- Creating a slot waits for the transactions that are open at that moment to
+-- end, so a long-running transaction delays the first cycle.
+--
+-- ────────────────────────────────────────────────────────────────────────────
+-- 4. Removing it
+-- ────────────────────────────────────────────────────────────────────────────
+--
+--   SELECT pg_drop_replication_slot('rootkey_connector');
+--   DROP PUBLICATION rootkey_connector;
+--   ALTER ROLE rootkey_connector NOREPLICATION;

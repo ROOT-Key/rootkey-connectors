@@ -37,6 +37,7 @@ The **full file is uploaded** — this is intentional. ROOTKey's cyber resilienc
 | AWS S3 | Terraform + Lambda (TypeScript / Node.js 22) | Yes | [aws-s3/](aws-s3/) |
 | SharePoint | Microsoft Graph | No | — |
 | OneDrive | Microsoft Graph | No | — |
+| PostgreSQL | Docker agent (TypeScript / Node.js 22) — preview | Yes | [postgres/](postgres/) |
 
 ## Documentation
 
