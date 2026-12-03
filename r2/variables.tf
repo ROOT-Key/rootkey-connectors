@@ -70,5 +70,5 @@ variable "max_file_size_bytes" {
 variable "tags" {
   type        = map(string)
   default     = {}
-  description = "Tags applied to the Worker script. Note: Cloudflare Queues and R2 event notifications do not currently support tags through the API, so these only land on the Worker."
+  description = "Deprecated and ignored: the Cloudflare provider v5 no longer accepts tags on a Worker script. Kept so that existing configurations that set it keep working."
 }

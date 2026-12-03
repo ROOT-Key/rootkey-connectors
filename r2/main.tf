@@ -95,19 +95,17 @@ resource "cloudflare_workers_script" "connector" {
         type = "plain_text"
         text = tostring(var.max_file_size_bytes)
       },
+      # Connector API Key — held as a Workers Secret (encrypted at rest, never
+      # visible in plaintext through the dashboard or API after creation). The
+      # Cloudflare provider v5 has no separate secret resource: a secret is a
+      # `secret_text` binding of the script.
+      {
+        name = "ROOTKEY_API_KEY"
+        type = "secret_text"
+        text = var.rootkey_api_key
+      },
     ],
   )
-
-  tags = var.tags
-}
-
-# Connector API Key — held as a Workers Secret (encrypted at rest, never visible
-# in plaintext through the dashboard or API after creation).
-resource "cloudflare_workers_secret" "rootkey_api_key" {
-  account_id  = var.cloudflare_account_id
-  script_name = cloudflare_workers_script.connector.script_name
-  name        = "ROOTKEY_API_KEY"
-  secret_text = var.rootkey_api_key
 }
 
 # ─── Queue → Worker wiring ─────────────────────────────────────────────────────
