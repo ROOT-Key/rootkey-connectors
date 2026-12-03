@@ -28,6 +28,9 @@ jobs:
           - name: r2 worker
             slug: r2-worker
             path: r2/worker
+          - name: oracle agent
+            slug: oracle-agent
+            path: oracle/agent
 
     defaults:
       run:

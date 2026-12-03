@@ -1,0 +1,22 @@
+-- ROOTKey Oracle connector — least-privilege database user.
+--
+-- Run as a DBA, connected to the database (in a multitenant database: to the
+-- PDB) that holds the tables you want to protect. Replace the password and the
+-- table list before running.
+--
+-- What the connector user can do after this script:
+--   * open a session;
+--   * read the tables you grant below — nothing else.
+-- It owns no objects, has no quota, cannot write, and cannot lock rows: READ
+-- (unlike SELECT) does not allow SELECT ... FOR UPDATE.
+--
+-- The connector creates nothing in your database: no triggers, no change
+-- tables, no supplemental logging. Removing it is DROP USER.
+
+CREATE USER rootkey_connector IDENTIFIED BY "change-me-to-a-long-random-password";
+
+GRANT CREATE SESSION TO rootkey_connector;
+
+-- One line per table listed in ORACLE_TABLES.
+GRANT READ ON hr.employees TO rootkey_connector;
+-- GRANT READ ON fin.invoices TO rootkey_connector;

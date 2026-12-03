@@ -35,6 +35,7 @@ The **full file is uploaded** — this is intentional. ROOTKey's cyber resilienc
 | Connector | Technology | Customer deployment required | Directory |
 |---|---|---|---|
 | AWS S3 | Terraform + Lambda (TypeScript / Node.js 22) | Yes | [aws-s3/](aws-s3/) |
+| Oracle Database 19c | Docker agent (TypeScript / Node.js 22) — preview | Yes | [oracle/](oracle/) |
 | SharePoint | Microsoft Graph | No | — |
 | OneDrive | Microsoft Graph | No | — |
 

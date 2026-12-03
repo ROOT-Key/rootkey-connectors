@@ -1,0 +1,43 @@
+# Example deployment of the ROOTKey Oracle connector.
+#
+#   cp .env.example .env                      # fill in the non-secret settings
+#   mkdir -p secrets && chmod 700 secrets
+#   printf '%s' 'rk_conn_…'  > secrets/rootkey_api_key
+#   printf '%s' '…'          > secrets/oracle_password
+#   chmod 600 secrets/*
+#   docker compose -f docker-compose.example.yml up -d --build
+
+services:
+  rootkey-oracle-connector:
+    build: ./agent
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Secrets are mounted as files instead of being passed as environment
+      # variables, which would be visible in `docker inspect`.
+      ROOTKEY_API_KEY_FILE: /run/secrets/rootkey_api_key
+      ORACLE_PASSWORD_FILE: /run/secrets/oracle_password
+    secrets:
+      - rootkey_api_key
+      - oracle_password
+    volumes:
+      # Watermarks and per-row hashes. Losing this volume is safe but not free:
+      # the next start re-reads every table and re-sends every row.
+      - rootkey-oracle-state:/var/lib/rootkey-oracle
+    # The agent accepts no inbound connections.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  rootkey_api_key:
+    file: ./secrets/rootkey_api_key
+  oracle_password:
+    file: ./secrets/oracle_password
+
+volumes:
+  rootkey-oracle-state:
