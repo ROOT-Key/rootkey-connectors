@@ -1,0 +1,60 @@
+# Example deployment of the ROOTKey PostgreSQL connector.
+#
+#   cp .env.example .env                      # fill in the non-secret settings
+#   mkdir -p secrets && chmod 700 secrets
+#   printf '%s' 'rk_conn_…'  > secrets/key_public_orders     # one key per table
+#   printf '%s' 'rk_conn_…'  > secrets/key_billing_ledger
+#   printf '%s' '…'          > secrets/postgres_password
+#   chmod 644 secrets/*     # read by the container's user (uid 1000); the 700
+#                           # directory is what keeps other host users out
+#   docker compose -f docker-compose.example.yml up -d --build
+
+services:
+  rootkey-postgres-connector:
+    build: ./agent
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Secrets are mounted as files instead of being passed as environment
+      # variables, which would be visible in `docker inspect`. The Connector
+      # API Keys are referenced from POSTGRES_TABLES in .env, one per table:
+      #   {"schema":"public","table":"orders","apiKeyFile":"/run/secrets/key_public_orders"}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      # The CA that signed the server certificate, when it is not a public one:
+      # POSTGRES_SSL_CA_FILE: /run/secrets/postgres_ca
+      # CAPTURE_MODE=logical with a separate replication role (see README):
+      # POSTGRES_REPLICATION_PASSWORD_FILE: /run/secrets/postgres_replication_password
+    secrets:
+      - key_public_orders
+      - key_billing_ledger
+      - postgres_password
+      # - postgres_ca
+      # - postgres_replication_password
+    volumes:
+      # One entry per protected row (its key and a hash): about 140 bytes per
+      # row, so size it for the tables you protect. Losing this volume is safe
+      # but not free: the next start re-reads every table.
+      - rootkey-postgres-state:/var/lib/rootkey-postgres
+    # The agent accepts no inbound connections.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  key_public_orders:
+    file: ./secrets/key_public_orders
+  key_billing_ledger:
+    file: ./secrets/key_billing_ledger
+  postgres_password:
+    file: ./secrets/postgres_password
+  # postgres_ca:
+  #   file: ./secrets/postgres_ca.pem
+  # postgres_replication_password:
+  #   file: ./secrets/postgres_replication_password
+
+volumes:
+  rootkey-postgres-state:

@@ -38,6 +38,7 @@ The **full file is uploaded** — this is intentional. ROOTKey's cyber resilienc
 | Oracle Database 19c | Docker agent (TypeScript / Node.js 22) — preview | Yes | [oracle/](oracle/) |
 | SharePoint | Microsoft Graph | No | — |
 | OneDrive | Microsoft Graph | No | — |
+| PostgreSQL | Docker agent (TypeScript / Node.js 22) — preview | Yes | [postgres/](postgres/) |
 
 ## Documentation
 
