@@ -24,6 +24,6 @@ output "dlq_queue_name" {
 }
 
 output "r2_event_notification_id" {
-  description = "ID of the R2 event-notification binding that routes object-created events to the queue."
-  value       = cloudflare_r2_bucket_event_notification.rootkey.id
+  description = "Identifies the R2 event-notification binding that routes object-created events to the queue. The Cloudflare provider v5 gives the binding no id of its own: it is identified by its bucket and queue, so this is the queue id."
+  value       = cloudflare_r2_bucket_event_notification.rootkey.queue_id
 }
