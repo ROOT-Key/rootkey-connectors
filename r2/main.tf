@@ -144,6 +144,5 @@ resource "cloudflare_r2_bucket_event_notification" "rootkey" {
 
   depends_on = [
     cloudflare_queue_consumer.events,
-    cloudflare_workers_secret.rootkey_api_key,
   ]
 }
