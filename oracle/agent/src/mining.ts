@@ -1,7 +1,7 @@
 import type { TableConfig } from "./config";
 import type { SourceDb } from "./oracle";
 import type { PostRecords } from "./rootkey";
-import { Cell, keyFromText, ScanPlan, toRecord } from "./schema";
+import { keyBinds, keyFromText, parseLobLocatorKey, ScanPlan, toRecord } from "./schema";
 import type { StateStore } from "./state";
 import { fullScan, fullScanDue, openTableSession, SyncOptions, SyncStats, TableSession } from "./sync";
 
@@ -132,6 +132,10 @@ const OP_INSERT = 1;
 const OP_DELETE = 2;
 const OP_UPDATE = 3;
 const OP_DDL = 5;
+// The start of a piecewise write to a LOB value. The LOB_WRITE / LOB_TRIM /
+// LOB_ERASE operations that follow it in the same transaction act on the row
+// it selected, so this one is enough to know that row changed.
+const OP_LOB_LOCATOR = 9;
 // A change LogMiner could not decode (it still knows which row it touched).
 const OP_UNSUPPORTED = 255;
 
@@ -174,9 +178,11 @@ export function buildMiningQuery(plans: ScanPlan[], container?: string): string 
     "TABLE_NAME",
     ...Array.from({ length: slots }, (_, i) => slot(i, "UNDO_VALUE")),
     ...Array.from({ length: slots }, (_, i) => slot(i, "REDO_VALUE")),
+    // The only place LogMiner names the row of a LOB locator selection.
+    `CASE WHEN OPERATION_CODE = ${OP_LOB_LOCATOR} THEN SQL_REDO END`,
   ];
   const where = [
-    `OPERATION_CODE IN (${[OP_INSERT, OP_DELETE, OP_UPDATE, OP_DDL, OP_UNSUPPORTED].join(", ")})`,
+    `OPERATION_CODE IN (${[OP_INSERT, OP_DELETE, OP_UPDATE, OP_DDL, OP_LOB_LOCATOR, OP_UNSUPPORTED].join(", ")})`,
     `(${plans.map((p) => `(${isTable(p)})`).join(" OR ")})`,
   ];
   // Mining from CDB$ROOT returns the changes of every container.
@@ -193,7 +199,13 @@ export interface MiningEvent {
   table: string;
   undo: Array<string | null>;
   redo: Array<string | null>;
+  // SQL_REDO of a LOB locator selection; null for every other operation.
+  lobSql: string | null;
 }
+
+// For a table with LOB columns LogMiner reports many changes with this ROWID
+// instead of the row's own: it identifies no row.
+const NO_ROWID = /^A{18}$/;
 
 export function parseMiningRow(row: MinedRow, slots: number): MiningEvent {
   const text = (cell: MinedRow[number]): string | null => (cell === null || cell === undefined ? null : String(cell));
@@ -201,11 +213,12 @@ export function parseMiningRow(row: MinedRow, slots: number): MiningEvent {
     commitScn: String(row[0]),
     operation: Number(row[1]),
     rollback: Number(row[2]) === 1,
-    rowId: text(row[3]),
+    rowId: ((id) => (id !== null && NO_ROWID.test(id) ? null : id))(text(row[3])),
     schema: String(row[4]),
     table: String(row[5]),
     undo: row.slice(6, 6 + slots).map(text),
     redo: row.slice(6 + slots, 6 + 2 * slots).map(text),
+    lobSql: text(row[6 + 2 * slots]),
   };
 }
 
@@ -238,9 +251,12 @@ function min(a: string, b: string): string {
 // that rows are re-read (and deletions sent) a batch at a time.
 class Pending {
   private rowIds = new Set<string>();
+  private keys = new Map<string, string[]>();
   private deletes: Array<{ key: string; scn: string }> = [];
   // Set when the redo log could not say what a change did to the table.
   needsFullScan = false;
+  // Whether one of those changes was a write to a LOB value.
+  lobWithoutKey = false;
 
   constructor(
     readonly session: TableSession,
@@ -254,8 +270,18 @@ class Pending {
     if (this.rowIds.size >= this.batchSize) await this.flush();
   }
 
+  // A row the log names by the value of its key rather than by ROWID. Returns
+  // false when the key cannot be looked up exactly.
+  async addKey(key: Array<string | null>): Promise<boolean> {
+    if (keyBinds(this.session.plan, key, 0) === undefined) return false;
+    if (this.deletes.length > 0) await this.flush();
+    this.keys.set(JSON.stringify(key), key as string[]);
+    if (this.keys.size >= this.batchSize) await this.flush();
+    return true;
+  }
+
   async addDelete(key: string, scn: string): Promise<void> {
-    if (this.rowIds.size > 0) await this.flush();
+    if (this.rowIds.size > 0 || this.keys.size > 0) await this.flush();
     this.deletes.push({ key, scn });
     if (this.deletes.length >= this.batchSize) await this.flush();
   }
@@ -268,6 +294,13 @@ class Pending {
       // A ROWID that holds no row any more yields nothing: the row was deleted
       // later, and that deletion is a change of its own further down the log.
       for (const row of await this.db.fetchByRowIds(session.plan, rowIds)) {
+        await session.offer(toRecord(session.plan, row));
+      }
+    }
+    if (this.keys.size > 0) {
+      const keys = [...this.keys.values()];
+      this.keys = new Map();
+      for (const row of await this.db.fetchByKeys(session.plan, keys)) {
         await session.offer(toRecord(session.plan, row));
       }
     }
@@ -289,6 +322,19 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
     // TRUNCATE, a partition dropped, the table re-created: rows changed
     // without a row-level change being logged.
     pending.needsFullScan = true;
+    return;
+  }
+
+  if (event.operation === OP_LOB_LOCATOR) {
+    // A write to a LOB value stored outside the row: the row itself does not
+    // change, so the log carries no ROWID for it. With primary-key
+    // supplemental logging on the table LogMiner names the row by its key;
+    // without it nothing says which row it was.
+    const key = parseLobLocatorKey(plan, event.lobSql);
+    if (!key || !(await pending.addKey(key))) {
+      pending.needsFullScan = true;
+      pending.lobWithoutKey = true;
+    }
     return;
   }
 
@@ -324,8 +370,16 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
   }
 
   // INSERT, UPDATE, or a change LogMiner could not decode.
-  if (event.rowId) await pending.addRow(event.rowId);
-  else pending.needsFullScan = true;
+  if (event.rowId) {
+    await pending.addRow(event.rowId);
+    return;
+  }
+  // No ROWID (a table with LOB columns): the key the row has after the change
+  // is in the redo data of an INSERT, and in both halves of an UPDATE when the
+  // table has primary-key supplemental logging.
+  const complete = (values: Array<string | null>): boolean => values.every((value) => value !== null);
+  const key = complete(redo) ? redo : complete(undo) ? undo : undefined;
+  if (!key || !(await pending.addKey(key))) pending.needsFullScan = true;
 }
 
 /**
@@ -474,7 +528,11 @@ export async function runMining(
         if (!target.needsFullScan) continue;
         log.warn(
           `${EVENT_LOGMINER_RESYNC}: table=${target.session.name} ` +
-            `reason="the redo log does not say which rows a change affected"`,
+            (target.lobWithoutKey
+              ? `reason="a LOB value was written and the redo log does not say in which row; ` +
+                `to avoid reading the table for it, run ALTER TABLE ${target.session.name} ` +
+                `ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS"`
+              : `reason="the redo log does not say which rows a change affected"`),
         );
         await scan(target.session);
       }

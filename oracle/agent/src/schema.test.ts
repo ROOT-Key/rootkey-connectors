@@ -1,8 +1,12 @@
 import {
+  isReservedName,
   buildScanPlan,
   hashData,
+  keyBinds,
   keyFromText,
+  keySql,
   oversizedValue,
+  parseLobLocatorKey,
   rowIdSql,
   toRecord,
   TableMeta,
@@ -67,6 +71,7 @@ describe("buildScanPlan", () => {
     );
     expect(plan.columns).toEqual([{ name: "ID", kind: "number", dataType: "NUMBER" }]);
     expect(plan.skipped.map((c) => c.name)).toEqual(["DOC", "OLD"]);
+    expect(plan.skipped.every((c) => c.reason === "unsupported_type")).toBe(true);
     expect(plan.sql).not.toContain("SSN");
   });
 
@@ -189,17 +194,33 @@ describe("limits of the ROOTKey API", () => {
     expect(plan.columns).toHaveLength(100);
   });
 
-  it("lists the columns the API drops by name", () => {
+  it("leaves out the columns whose name the API reserves, with the API's own case rule", () => {
+    const reserved = ["__INTERNAL", "__proto__", "constructor_id", "prototype", "eval", "Function", "setTimeout", "setInterval"];
+    const allowed = ["CONSTRUCTOR", "CONSTRUCTOR_NAME", "PROTOTYPE", "EVAL", "FUNCTION", "_X", "X__"];
     const plan = buildScanPlan(
       T,
-      meta([
-        ["ID", "NUMBER"],
-        ["__INTERNAL", "NUMBER"],
-        ["constructor_id", "NUMBER"],
-        ["CONSTRUCTOR", "NUMBER"],
-      ]),
+      meta([["ID", "NUMBER"], ...[...reserved, ...allowed].map((n): [string, string] => [n, "NUMBER"])]),
     );
-    expect(plan.dropped).toEqual(["__INTERNAL", "constructor_id"]);
+    expect(plan.skipped).toEqual(reserved.map((name) => ({ name, dataType: "NUMBER", reason: "reserved_name" })));
+    expect(plan.columns.map((c) => c.name)).toEqual(["ID", ...allowed]);
+    for (const name of reserved) expect(plan.selectSql).not.toContain(`"${name}"`);
+    expect(reserved.every(isReservedName)).toBe(true);
+    expect(allowed.some(isReservedName)).toBe(false);
+  });
+
+  it("does not count reserved columns against the 100-column limit", () => {
+    const columns: Array<[string, string]> = Array.from({ length: 100 }, (_, i) => [`C${i}`, "NUMBER"]);
+    const plan = buildScanPlan({ ...T, keyColumns: ["C0"] }, meta([...columns, ["__V", "NUMBER"]]));
+    expect(plan.columns).toHaveLength(100);
+  });
+
+  it("refuses a key column whose name the API reserves", () => {
+    expect(() =>
+      buildScanPlan({ ...T, keyColumns: ["constructor_id"] }, meta([["constructor_id", "NUMBER"], ["N", "NUMBER"]])),
+    ).toThrow('HR.EMPLOYEES: key column "constructor_id" has a name the ROOTKey API reserves and cannot be sent');
+    expect(() => buildScanPlan(T, { columns: [{ name: "__ID", dataType: "NUMBER" }], primaryKey: ["__ID"] })).toThrow(
+      "reserves",
+    );
   });
 
   it("finds a value above 65,536 bytes, counted in UTF-8", () => {
@@ -249,5 +270,84 @@ describe("keyFromText", () => {
     );
     expect(keyFromText(single, ["12345678901234567890"])).toBe("12345678901234567890");
     expect(keyFromText(single, ["42"])).toBe(toRecord(single, ["1", "42", "x"]).key);
+  });
+});
+
+describe("lookups by key", () => {
+  const docs = buildScanPlan(
+    { schema: "HR", table: "DOCS", apiKey: "k" },
+    {
+      columns: [
+        { name: "DAY", dataType: "DATE" },
+        { name: "CODE", dataType: "CHAR" },
+        { name: "N", dataType: "NUMBER" },
+        { name: "TAG", dataType: "VARCHAR2" },
+        { name: "BODY", dataType: "CLOB" },
+      ],
+      primaryKey: ["DAY", "CODE", "N", "TAG"],
+    },
+  );
+  const redo = (where: string): string =>
+    `DECLARE \n loc_c CLOB; \n buf_c VARCHAR2(6156); \nBEGIN\n select "BODY" into loc_c from "HR"."DOCS"${where} for update;\n`;
+
+  it("reads the key from the WHERE clause of a LOB locator selection", () => {
+    // Text taken from V$LOGMNR_CONTENTS.SQL_REDO of a real database.
+    const where =
+      ` where "DAY" = TO_DATE(' 2024-02-29T00:00:00', 'SYYYY-MM-DD"T"HH24:MI:SS') and "CODE" = 'AB  ' ` +
+      `and "N" = '.5' and "TAG" = 'it''s "x" and y = ''z'''`;
+    expect(parseLobLocatorKey(docs, redo(where))).toEqual([
+      "2024-02-29T00:00:00",
+      "AB  ",
+      ".5",
+      `it's "x" and y = 'z'`,
+    ]);
+    const bc =
+      ` where "DAY" = TO_DATE('-0044-03-15T00:00:00', 'SYYYY-MM-DD"T"HH24:MI:SS') and "CODE" = 'ZZZZ' ` +
+      `and "N" = '-1234567.25' and "TAG" = 't' and "OTHER" = '3'`;
+    expect(parseLobLocatorKey(docs, redo(bc))).toEqual(["-0044-03-15T00:00:00", "ZZZZ", "-1234567.25", "t"]);
+  });
+
+  const day = `"DAY" = TO_DATE(' 2024-02-29T00:00:00', 'SYYYY-MM-DD"T"HH24:MI:SS')`;
+  it.each([
+    ["no WHERE clause (no primary-key supplemental logging)", redo("")],
+    ["a key column is missing", redo(` where ${day} and "CODE" = 'AB  '`)],
+    [
+      "another date format",
+      redo(` where "DAY" = TO_DATE('29-FEB-24', 'DD-MON-RR') and "CODE" = 'AB  ' and "N" = '1' and "TAG" = 't'`),
+    ],
+    ["an unquoted value", redo(` where ${day} and "CODE" = 'AB  ' and "N" = 1 and "TAG" = 't'`)],
+    ["a truncated statement", `select "BODY" into loc_c from "HR"."DOCS" where ${day} and "CODE" = 'AB`],
+    ["another table", `select "BODY" into loc_c from "HR"."OTHER" where "N" = '1' for update;`],
+    ["nothing", null],
+  ])("gives up on %s", (_name, sql) => {
+    expect(parseLobLocatorKey(docs, sql)).toBeUndefined();
+  });
+
+  it("builds a typed predicate and its binds", () => {
+    expect(keySql(docs, 2)).toBe(
+      `${docs.selectSql} WHERE ` +
+        `(t."DAY" = TO_DATE(:k0_0, 'SYYYY-MM-DD"T"HH24:MI:SS') AND t."CODE" = :k0_1 AND ` +
+        `t."N" = TO_NUMBER(:k0_2, :f0_2, 'NLS_NUMERIC_CHARACTERS=''.,''') AND t."TAG" = :k0_3) OR ` +
+        `(t."DAY" = TO_DATE(:k1_0, 'SYYYY-MM-DD"T"HH24:MI:SS') AND t."CODE" = :k1_1 AND ` +
+        `t."N" = TO_NUMBER(:k1_2, :f1_2, 'NLS_NUMERIC_CHARACTERS=''.,''') AND t."TAG" = :k1_3)`,
+    );
+    expect(keyBinds(docs, ["2024-02-29T00:00:00", "AB  ", "-1234567.25", "t"], 1)).toEqual({
+      k1_0: "2024-02-29T00:00:00",
+      k1_1: "AB  ",
+      k1_2: "-1234567.25",
+      f1_2: "9999999D99",
+      k1_3: "t",
+    });
+    expect(keyBinds(docs, ["2024-02-29T00:00:00", "AB  ", ".5", "t"], 0)!.f0_2).toBe("D9");
+    expect(keyBinds(docs, ["2024-02-29T00:00:00", "AB  ", "42", "t"], 0)!.f0_2).toBe("99");
+  });
+
+  it.each([
+    ["an exponent", ["2024-02-29T00:00:00", "AB  ", "1E+40", "t"]],
+    ["an empty number", ["2024-02-29T00:00:00", "AB  ", "-", "t"]],
+    ["a date in another form", ["29-FEB-24", "AB  ", "1", "t"]],
+    ["a missing part", ["2024-02-29T00:00:00", null, "1", "t"]],
+  ])("refuses to look up %s", (_name, key) => {
+    expect(keyBinds(docs, key, 0)).toBeUndefined();
   });
 });

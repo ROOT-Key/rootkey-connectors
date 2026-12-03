@@ -123,8 +123,9 @@ describe("buildMiningQuery", () => {
         "CASE WHEN SEG_OWNER = 'HR' AND TABLE_NAME = 'ASSIGNMENTS' THEN LTRIM(DBMS_LOGMNR.MINE_VALUE(UNDO_VALUE, 'HR.ASSIGNMENTS.DAY')) END, " +
         "CASE WHEN SEG_OWNER = 'HR' AND TABLE_NAME = 'EMPLOYEES' THEN DBMS_LOGMNR.MINE_VALUE(REDO_VALUE, 'HR.EMPLOYEES.ID') " +
         "WHEN SEG_OWNER = 'HR' AND TABLE_NAME = 'ASSIGNMENTS' THEN DBMS_LOGMNR.MINE_VALUE(REDO_VALUE, 'HR.ASSIGNMENTS.DEPT') END, " +
-        "CASE WHEN SEG_OWNER = 'HR' AND TABLE_NAME = 'ASSIGNMENTS' THEN LTRIM(DBMS_LOGMNR.MINE_VALUE(REDO_VALUE, 'HR.ASSIGNMENTS.DAY')) END " +
-        "FROM V$LOGMNR_CONTENTS WHERE OPERATION_CODE IN (1, 2, 3, 5, 255) " +
+        "CASE WHEN SEG_OWNER = 'HR' AND TABLE_NAME = 'ASSIGNMENTS' THEN LTRIM(DBMS_LOGMNR.MINE_VALUE(REDO_VALUE, 'HR.ASSIGNMENTS.DAY')) END, " +
+        "CASE WHEN OPERATION_CODE = 9 THEN SQL_REDO END " +
+        "FROM V$LOGMNR_CONTENTS WHERE OPERATION_CODE IN (1, 2, 3, 5, 9, 255) " +
         "AND ((SEG_OWNER = 'HR' AND TABLE_NAME = 'EMPLOYEES') OR (SEG_OWNER = 'HR' AND TABLE_NAME = 'ASSIGNMENTS')) " +
         "AND SRC_CON_NAME = 'ORCLPDB1'",
     );
@@ -150,7 +151,14 @@ describe("parseMiningRow", () => {
       table: "T",
       undo: ["1", null],
       redo: ["2", null],
+      lobSql: null,
     });
+  });
+
+  it("treats the all-A ROWID of a LOB table as no ROWID", () => {
+    const row = ["120", 1, 0, "AAAAAAAAAAAAAAAAAA", "HR", "T", null, null, "7", null, null];
+    expect(parseMiningRow(row, 2).rowId).toBeNull();
+    expect(parseMiningRow(["120", 9, 0, "AAAAAAAAAAAAAAAAAA", "HR", "T", null, null, "select 1"], 1).lobSql).toBe("select 1");
   });
 });
 
@@ -165,6 +173,7 @@ type Change = {
   undo?: Array<string | null>;
   redo?: Array<string | null>;
   rollback?: boolean;
+  lobSql?: string;
 };
 
 class FakeOracle implements SourceDb {
@@ -172,6 +181,7 @@ class FakeOracle implements SourceDb {
   tables: Record<string, Map<string, Cell[]>> = { EMPLOYEES: new Map(), ASSIGNMENTS: new Map() };
   scans: string[] = [];
   fetches: string[][] = [];
+  keyFetches: string[][][] = [];
   async databaseName(): Promise<string> {
     return "ORCLPDB1";
   }
@@ -189,6 +199,13 @@ class FakeOracle implements SourceDb {
       const row = this.tables[p.table].get(id);
       return row ? [row] : [];
     });
+  }
+  async fetchByKeys(p: ScanPlan, keys: string[][]): Promise<Cell[][]> {
+    this.keyFetches.push(keys);
+    // Rows are [scn, ...columns] and both test tables lead with their key.
+    return [...this.tables[p.table].values()].filter((row) =>
+      keys.some((key) => key.every((value, i) => row[1 + i] === value)),
+    );
   }
   async close(): Promise<void> {}
 }
@@ -234,6 +251,7 @@ class FakeMiner implements LogMinerDb {
         c.table,
         ...(c.undo ?? [null, null]),
         ...(c.redo ?? [null, null]),
+        c.lobSql ?? null,
       ];
     }
   }
@@ -254,6 +272,8 @@ const DELETE = 2;
 const UPDATE = 3;
 const DDL = 5;
 const UNSUPPORTED = 255;
+const LOB_LOCATOR = 9;
+const NO_ROWID = "AAAAAAAAAAAAAAAAAA";
 
 function options(overrides: Partial<MiningOptions> = {}): MiningOptions {
   return {
@@ -754,5 +774,93 @@ describe("runMining", () => {
     await runMining({ db, miner, store, post }, TABLES, { ...options({ skipPrerequisiteCheck: true }), log: undefined });
     expect(spy).toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe("changes LogMiner reports without a ROWID (tables with LOB columns)", () => {
+  const lobSql = (where: string): string =>
+    `DECLARE \n loc_c CLOB; \nBEGIN\n select "NOTES" into loc_c from "HR"."EMPLOYEES"${where} for update;\n`;
+
+  beforeEach(async () => {
+    await cycle();
+    sent = [];
+  });
+
+  it("reads an inserted row by the key in the redo data", async () => {
+    employees().set("R3", employee(3, "Eva"));
+    miner.log.push({ commit: miner.scn + 5, op: INSERT, table: "EMPLOYEES", rowId: NO_ROWID, redo: ["3", null] });
+    await deliver();
+    expect(sent).toEqual(["EMPLOYEES upsert 3"]);
+    expect(db.keyFetches).toEqual([[["3"]]]);
+    expect(db.fetches).toEqual([]);
+    expect(db.scans).toEqual(["EMPLOYEES", "ASSIGNMENTS"]);
+  });
+
+  it("reads an updated row by its key, and marks the old key deleted when the key changed", async () => {
+    employees().set("R1", employee(1, "Ana Maria"));
+    miner.log.push({
+      commit: miner.scn + 5,
+      op: UPDATE,
+      table: "EMPLOYEES",
+      rowId: NO_ROWID,
+      undo: ["1", null],
+      redo: ["1", null],
+    });
+    await deliver();
+    expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+
+    employees().set("R2", employee(20, "Rui"));
+    miner.log.push({
+      commit: miner.scn + 5,
+      op: UPDATE,
+      table: "EMPLOYEES",
+      rowId: NO_ROWID,
+      undo: ["2", null],
+      redo: ["20", null],
+    });
+    await deliver();
+    expect(sent.sort()).toEqual(["EMPLOYEES delete 2", "EMPLOYEES upsert 20"]);
+    expect(db.scans).toEqual(["EMPLOYEES", "ASSIGNMENTS"]);
+  });
+
+  it("reads the table when an update carries neither ROWID nor key", async () => {
+    employees().set("R1", employee(1, "Changed"));
+    miner.log.push({ commit: miner.scn + 5, op: UPDATE, table: "EMPLOYEES", rowId: NO_ROWID });
+    await deliver();
+    expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+    expect(db.scans.filter((t) => t === "EMPLOYEES")).toHaveLength(2);
+  });
+
+  it("reads the row a LOB write names by key", async () => {
+    employees().set("R1", employee(1, "long text"));
+    miner.log.push({
+      commit: miner.scn + 5,
+      op: LOB_LOCATOR,
+      table: "EMPLOYEES",
+      rowId: NO_ROWID,
+      lobSql: lobSql(` where "ID" = '1'`),
+    });
+    await deliver();
+    expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+    expect(db.keyFetches).toEqual([[["1"]]]);
+    expect(db.scans).toEqual(["EMPLOYEES", "ASSIGNMENTS"]);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("reads the table when a LOB write does not name its row, and says how to avoid it", async () => {
+    employees().set("R1", employee(1, "long text"));
+    miner.log.push({ commit: miner.scn + 5, op: LOB_LOCATOR, table: "EMPLOYEES", rowId: NO_ROWID, lobSql: lobSql("") });
+    await deliver();
+    expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+    expect(db.scans.filter((t) => t === "EMPLOYEES")).toHaveLength(2);
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.stringContaining("ALTER TABLE HR.EMPLOYEES ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS"),
+    );
+  });
+
+  it("asks for LOB locator selections in the mining query", () => {
+    const sql = buildMiningQuery([plan(EMPLOYEES)]);
+    expect(sql).toContain("OPERATION_CODE IN (1, 2, 3, 5, 9, 255)");
+    expect(sql).toContain("CASE WHEN OPERATION_CODE = 9 THEN SQL_REDO END");
   });
 });

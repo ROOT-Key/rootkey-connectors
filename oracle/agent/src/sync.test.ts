@@ -4,7 +4,7 @@ import * as path from "path";
 import { FatalError, PermanentError } from "./errors";
 import type { SourceDb } from "./oracle";
 import type { RecordSource } from "./rootkey";
-import type { Cell, TableMeta, WireRecord } from "./schema";
+import type { Cell, TableMeta, SourceRecord, WireRecord } from "./schema";
 import { StateStore } from "./state";
 import { openTableSession, sourceId, syncTable, SyncOptions } from "./sync";
 
@@ -36,6 +36,9 @@ class FakeDb implements SourceDb {
     }
   }
   async fetchByRowIds(): Promise<Cell[][]> {
+    return [];
+  }
+  async fetchByKeys(): Promise<Cell[][]> {
     return [];
   }
   async close(): Promise<void> {}
@@ -283,7 +286,7 @@ describe("syncTable", () => {
     await sync();
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.warn).toHaveBeenCalledWith(
-      'rootkey.oracle.column_skipped: table=HR.EMPLOYEES column="DOC" type="XMLTYPE"',
+      'rootkey.oracle.column_skipped: table=HR.EMPLOYEES column="DOC" type="XMLTYPE" reason=unsupported_type',
     );
     await sync();
     expect(log.warn).toHaveBeenCalledTimes(1);
@@ -321,14 +324,34 @@ describe("syncTable", () => {
     expect(dead.reason).toBe('column "NAME" holds more than 65536 bytes, the most the API stores in one value');
   });
 
-  it("warns about columns the API drops, on full scans", async () => {
+  it("never sends a column whose name the API reserves, and says so on full scans", async () => {
     db.meta = { ...META, columns: [...META.columns, { name: "__V", dataType: "NUMBER" }] };
-    db.rows = [["100", "1", "Ana", "3"]];
-    await sync();
+    db.rows = [["100", "1", "Ana"]];
+    const stats = await sync();
+    expect(stats).toMatchObject({ sent: 1, deadLettered: 0 });
+    expect(Object.keys((posted[0].records[0] as SourceRecord).data)).toEqual(["ID", "NAME"]);
     expect(log.warn).toHaveBeenCalledWith(
-      'rootkey.oracle.column_dropped_by_api: table=HR.EMPLOYEES column="__V"',
+      'rootkey.oracle.column_skipped: table=HR.EMPLOYEES column="__V" type="NUMBER" reason=reserved_name',
     );
   });
+
+  it("splits a batch the API answers 413 to, and delivers every record", async () => {
+    db.rows = Array.from({ length: 8 }, (_, i) => ["100", String(i + 1), "x".repeat(1000)]);
+    const sizes: number[] = [];
+    post.mockImplementation(async (apiKey: string, source: RecordSource, records: WireRecord[]) => {
+      sizes.push(records.length);
+      if (JSON.stringify(records).length > 2500) {
+        throw new PermanentError("ROOTKey API rejected the records with 413 from /records: request_too_large");
+      }
+      posted.push({ apiKey, source, records });
+    });
+    const stats = await sync();
+    expect(stats).toMatchObject({ sent: 8, deadLettered: 0 });
+    expect(keys()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    expect(sizes).toEqual([8, 4, 2, 2, 4, 2, 2]);
+    expect(fs.existsSync(path.join(dir, "dead-letter.jsonl"))).toBe(false);
+  });
+
 });
 
 describe("deletes (rowscn mode)", () => {

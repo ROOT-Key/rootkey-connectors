@@ -42,19 +42,34 @@ For a 100-million-row table `rowscn` is the wrong mode: every poll would read al
 - **A change reaches ROOTKey up to two poll intervals after its commit.** A cycle never mines up to "now", only up to the SCN the previous cycle saw (a commit can have an SCN before its redo is on disk).
 - **A transaction left open holds the read position back.** LogMiner returns a transaction when it commits, so mining must restart from the first change of the oldest transaction still open. A session that sits idle inside a transaction for hours makes every cycle re-read hours of redo (nothing is sent twice). Kill such sessions, as you would for undo retention.
 - **LogMiner runs in the database** and uses its CPU and memory while a window is read. Point the agent at a physical standby if the primary must not carry it — not verified by us; see below.
-- **DDL on a protected table** (`TRUNCATE`, `ALTER TABLE … MOVE`, partition maintenance, adding a column) triggers one full read of that table, because the log then no longer says which rows changed.
+- **DDL on a protected table** (`TRUNCATE`, `ALTER TABLE … MOVE`, partition maintenance, adding a column) triggers one full read of that table, because the log then no longer says which rows changed. So does a large LOB write on a table without primary-key supplemental logging (see below).
 
 ### What was verified, and what was not
 
-Verified against a real multitenant Oracle database (XE 18c, mining from `CDB$ROOT`, rows read in the PDB): initial snapshot; INSERT, UPDATE (including LOB columns) and DELETE with single and composite keys of type `NUMBER`, `VARCHAR2`, `CHAR` and `DATE`; delete followed by re-insert of the same key; a transaction open across several cycles and then committed; ROLLBACK and ROLLBACK TO SAVEPOINT; an agent failure in the middle of a window; archived logs removed while the agent was down (gap → resync → mining resumes); `TRUNCATE` and `ALTER TABLE … MOVE`; and, in `rowscn` mode, delete detection and the mass-delete safety valve.
+Verified against real multitenant Oracle databases, mining from `CDB$ROOT` and reading rows in the PDB, with the SQL scripts of this repository run as they are and **supplemental logging on** — **Oracle Database 21c Express Edition** (21.0.0.0.0) and **Oracle AI Database 26ai Free** (23.26.4.0.0) — in both capture modes:
+
+- initial snapshot; INSERT, UPDATE and DELETE with single and composite keys of type `NUMBER`, `VARCHAR2`, `CHAR` and `DATE`;
+- an `UPDATE` that changes a primary-key value: single key, each part and all parts of a composite key, two rows swapping keys in one transaction (the old key is marked deleted, the new one created), and a rolled-back key change (nothing is sent);
+- LOB columns: an `UPDATE` that rewrites a large `CLOB`, an `INSERT` with one, and writes through `DBMS_LOB` — with and without primary-key supplemental logging on the table (see [`logminer` mode](#logminer-mode));
+- delete followed by re-insert of the same key; a transaction open across several cycles and then committed; ROLLBACK; an API outage in the middle of a window (nothing lost, nothing sent twice);
+- archived logs removed while the agent was down (gap → resync → mining resumes); `TRUNCATE`, `ALTER TABLE … MOVE`, an index rebuild;
+- in `rowscn` mode, delete detection and the mass-delete safety valve;
+- the example deployment itself (`docker-compose.example.yml`, built image, secrets as files, non-root, read-only filesystem), in both modes, on 21c XE;
+- a table with columns whose names the API reserves (they are left out, the rest of the row is delivered);
+- with the mining user under a Unified Auditing policy and a profile with `SESSIONS_PER_USER 2` (26ai Free; on 21c XE the policy could be created but that image wrote no audit records at all).
+
+An earlier round ran on XE 18c, which cannot enable supplemental logging; nothing in this list relies on it.
 
 **Not verified — test these in your own environment before relying on them:**
 
-- **Oracle 19c itself, RAC, Data Guard standbys, ASM.** The code handles several redo threads and reads the log list from `V$LOG` / `V$ARCHIVED_LOG`, but it has only run against a single-instance XE 18c.
-- **An `UPDATE` that changes a primary-key value.** Oracle XE cannot enable supplemental logging, and without it LogMiner reports such a change as undecodable. The agent then still sends the row under its new key, but the old key is not marked deleted until a full scan. With supplemental logging enabled — a hard requirement outside test databases — the code path that marks the old key deleted applies; it is covered by unit tests only.
-- **Supplemental logging enabled.** For the same reason, every real-database test ran with it *off*, with Oracle's in-memory undo disabled instead (`_in_memory_undo=false`), which is what supplemental logging does implicitly. We observed directly why the prerequisite is not optional: with in-memory undo active, committed transactions were absent from LogMiner's output.
+- **Oracle 19c itself, RAC, Data Guard standbys (mining on a standby), ASM.** No 19c image was available to us. The code handles several redo threads and reads the log list from `V$LOG` / `V$ARCHIVED_LOG`, but it has only run against single-instance 18c XE, 21c XE and 26ai Free. Those are not 19c.
+- **A non-multitenant database** (variant 2a of `create-logminer-user.sql`): every test database was a CDB.
 - Key columns of other types (`TIMESTAMP`, `RAW`, `NVARCHAR2`, …) are **refused** in `logminer` mode rather than guessed at: the key of a deleted row is recovered from the redo log and must be spelled exactly like the key the table scan produced.
-- A LOB changed only through the LOB API (`DBMS_LOB.WRITE` on a locator, with no `UPDATE` of the row) is not picked up from the log; only a full scan sees it.
+
+**Observed, and worth knowing:**
+
+- **Narrowing `CONTAINER_DATA` does not restrict LogMiner.** With `ALTER USER c##rootkey_miner SET CONTAINER_DATA = (CDB$ROOT, <pdb>) CONTAINER = CURRENT` the agent keeps working, and `GV$TRANSACTION` then shows only that PDB — but `V$LOGMNR_CONTENTS` still returned the changes of another PDB, `SQL_REDO` included (same result with `FOR SYS.V_$LOGMNR_CONTENTS`; 21c XE and 26ai Free). The mining user can read the redo of the whole CDB whatever `CONTAINER_DATA` says.
+- **A Resource Manager consumer group cannot cap the mining user in a multitenant database.** Its session lives in `CDB$ROOT`, where `DBMS_RESOURCE_MANAGER.CREATE_CONSUMER_GROUP` fails with `ORA-65046: operation not allowed from outside a pluggable database`. Inside the PDB the same statements work, and the row-reading user's sessions do land in the group (26ai Free; 21c XE has no Resource Manager).
 
 If any of this matters for a table, run a periodic full scan as a safety net in `logminer` mode too (`FULL_SCAN_INTERVAL_MINUTES`, e.g. `10080` for weekly).
 
@@ -78,6 +93,8 @@ Why the hash is needed: unless a table was created with `ROWDEPENDENCIES`, Oracl
 3. **Re-read, don't decode.** For an INSERT or UPDATE the log is only used to learn *which* row changed (its `ROWID`). The row is then read from the table with the same query a scan uses and goes through the same hash comparison — so a record is identical whichever mode captured it, and a change LogMiner cannot decode is still captured.
 4. **Deletes by key.** A deleted row cannot be read, so its key is recovered from the undo data in the log and a delete is sent for it.
 5. **Advance.** Only when the whole window has been delivered does the position move.
+
+**Tables with LOB columns.** With supplemental logging on, LogMiner reports some changes of such a table without a `ROWID`: an `INSERT` or `UPDATE` that writes a LOB stored out of line (roughly, above 4,000 bytes), and any write through `DBMS_LOB`. The agent then finds the row by its key instead. The log names the key only if the table logs it: run `ALTER TABLE … ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS` on every protected table that has a `CLOB`, `NCLOB` or `BLOB` column. Without it nothing is lost, but each such change makes the agent read the whole table again (`rootkey.oracle.logminer_resync`).
 
 In a multitenant database LogMiner must run in `CDB$ROOT` (19c), so the agent holds two connections: a common user in the root for mining, and the ordinary connector user in the PDB for reading rows.
 
@@ -118,7 +135,7 @@ In `rowscn` mode a deleted row leaves nothing to find — there is no row to car
 
 ### Columns that are skipped
 
-The agent sends a column only if it can render its value as text in a form that is the same on every machine — the record's hash is computed over that text. Three kinds of column are left out; in every case **the rest of the row is still protected**.
+The agent sends a column only if it can render its value as text in a form that is the same on every machine — the record's hash is computed over that text. Four kinds of column are left out; in every case **the rest of the row is still protected**.
 
 | Column | Why it is not sent | What you see |
 |---|---|---|
@@ -126,7 +143,9 @@ The agent sends a column only if it can render its value as text in a form that 
 | `BFILE` | The value is a pointer to a file on the database server's disk; the content is not in the database. | same |
 | `XMLTYPE`, object types, collections (`VARRAY`, nested tables), `SDO_GEOMETRY`, `JSON` | No single canonical text form: the same value can be serialised in several ways, and a hash over it would report changes that did not happen. | same |
 | Any column listed in `excludeColumns` | You asked for it. It is left out of the query itself. | nothing |
-| A column whose name starts with `__` or contains `constructor` | The agent sends it, but the ROOTKey API drops it on arrival (reserved names). | `rootkey.oracle.column_dropped_by_api`, on full scans |
+| A column whose name the ROOTKey API reserves: it starts with `__`, contains `constructor`, or is exactly `prototype`, `eval`, `Function`, `setTimeout` or `setInterval` | The API refuses a record that carries such a name (`400`), so the column is left out of the query. The match is case-sensitive: an ordinary upper-case Oracle name such as `CONSTRUCTOR_ID` or `PROTOTYPE` is sent; a quoted lower-case `"constructor_id"` is not. | `rootkey.oracle.column_skipped … reason=reserved_name`, on full scans |
+
+A reserved name cannot be a key column: the agent refuses the table and asks for other `keyColumns`. To protect the content of such a column, expose it under another name (a view with the same key, or a virtual column) and exclude the original.
 
 The connector has no workaround for the first three: if the content of such a column must be protected, it has to exist in a supported type (for XML or JSON documents, a `CLOB`). To silence a warning you have reviewed, add the column to `excludeColumns`.
 
@@ -163,8 +182,10 @@ printf '%s' 'the-database-password' > secrets/oracle_password
 ```
 
 ```bash
-chmod 600 secrets/*
+chmod 644 secrets/*
 ```
+
+The agent runs as an unprivileged user inside the container (uid 1000) and has to read these files; the `secrets` directory itself stays `700`, which is what keeps other users of the host away from them. With `chmod 600` the agent can read them only if your own uid happens to be 1000 — as `root`, or any other user, it stops with `EACCES: permission denied, open '/run/secrets/…'`.
 
 ```bash
 docker compose -f docker-compose.example.yml up -d --build
@@ -267,6 +288,7 @@ A batch holds at most 100 records and is applied in array order. What the agent 
 | `401`, `403`, `404`, `410` | The connector is refused: wrong key, a key of a connector that is not an Oracle connector (403), wrong endpoint, or its ROOTKey table deleted or paused (410). Stop the cycle, retry next poll. Never dead-lettered. |
 | `408`, `425`, `429`, `5xx` | Retry with backoff. `429` means the organisation's quota is exceeded. |
 | `400` (`errorCode: invalid_connector_request`), any other `4xx` | A record is unacceptable. The records before it in the batch have already been applied. The batch is split and re-posted until the record is isolated, which is then dead-lettered. |
+| `413` | The request body is above the API's 5 MB limit; nothing was applied. The batch is split in half and each half re-posted, until it fits. The agent keeps a request below 4 MB of records (and a record below 1 MB), so this is not expected; a single record that still gets `413` is dead-lettered. |
 
 ### How column values are encoded
 
@@ -306,10 +328,9 @@ The agent logs to stdout/stderr. **Stable log markers** (use these for alerting)
 | `rootkey.record.dead_letter` | A record was rejected for good or is beyond the size limits. Details are in `dead-letter.jsonl`. | Any occurrence. |
 | `rootkey.oracle.mass_delete_suspected` | A full scan found more than `MAX_DELETE_PERCENT` of a table missing. **No delete was sent.** | Any occurrence → a person decides. |
 | `rootkey.oracle.logminer_gap` | The redo log no longer covers the position to resume from. The tables are being read again in full. | Any occurrence — check archived-log retention. |
-| `rootkey.oracle.logminer_resync` | DDL, or a change the log could not describe, on one table. That table is being read again in full. | Review if frequent. |
+| `rootkey.oracle.logminer_resync` | DDL, or a change the log could not describe, on one table. That table is being read again in full. | Review if frequent. If the reason mentions a LOB, add primary-key supplemental logging to the table. |
 | `rootkey.oracle.logminer_prerequisites_unchecked` | `LOGMINER_SKIP_PREREQUISITE_CHECK` is set and the database does not meet the prerequisites. | Must never appear in production. |
-| `rootkey.oracle.column_skipped` | A column has an unsupported type and is not protected. Logged on full scans. | Review once. |
-| `rootkey.oracle.column_dropped_by_api` | A column's name is reserved by the API, which drops it. Logged on full scans. | Review once. |
+| `rootkey.oracle.column_skipped` | A column is not sent and not protected: `reason=unsupported_type`, or `reason=reserved_name` (the API refuses the name). Logged on full scans. | Review once. |
 
 A successful sync that delivered something logs one line:
 
@@ -333,12 +354,13 @@ Within one poll interval (`logminer` mode: two) the agent logs a `Synced HR.EMPL
 If nothing arrives:
 
 1. **Read the agent's log** — `docker compose -f docker-compose.example.yml logs -f`. Every failure mode has a marker from the table above, with the Oracle or API error in the `reason`.
-2. **`table not found or not readable`** — the `READ` grant is missing, or the name's case does not match (use the JSON form of `ORACLE_TABLES` for case-sensitive names).
-3. **`NJS-116` / "password verifier type … is not supported"** — the user has only a 10G password verifier. Reset the password with a current `SQLNET.ALLOWED_LOGON_VERSION_SERVER`.
-4. **`ORA-01555` during a scan** — the scan runs longer than the undo retention allows. Poll a standby, or raise `UNDO_RETENTION`.
-5. **`CAPTURE_MODE=logminer cannot be used: …`** — the database is not in `ARCHIVELOG` mode or minimal supplemental logging is off. See [`sql/create-logminer-user.sql`](sql/create-logminer-user.sql).
-6. **`ORA-01031` / `ORA-00942` in `logminer` mode** — a grant of `create-logminer-user.sql` is missing, or (multitenant) `ORACLE_LOGMINER_CONNECT_STRING` points at the PDB instead of the root.
-7. **`HR.T has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
+2. **`EACCES: permission denied, open '/run/secrets/…'`** — the container's user (uid 1000) cannot read the secret files: `chmod 644 secrets/*` (the directory stays `700`).
+3. **`table not found or not readable`** — the `READ` grant is missing, or the name's case does not match (use the JSON form of `ORACLE_TABLES` for case-sensitive names).
+4. **`NJS-116` / "password verifier type … is not supported"** — the user has only a 10G password verifier. Reset the password with a current `SQLNET.ALLOWED_LOGON_VERSION_SERVER`.
+5. **`ORA-01555` during a scan** — the scan runs longer than the undo retention allows. Poll a standby, or raise `UNDO_RETENTION`.
+6. **`CAPTURE_MODE=logminer cannot be used: …`** — the database is not in `ARCHIVELOG` mode or minimal supplemental logging is off. See [`sql/create-logminer-user.sql`](sql/create-logminer-user.sql).
+7. **`ORA-01031` / `ORA-00942` in `logminer` mode** — a grant of `create-logminer-user.sql` is missing, or (multitenant) `ORACLE_LOGMINER_CONNECT_STRING` points at the PDB instead of the root.
+8. **`HR.T has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
 
 ## Development
 

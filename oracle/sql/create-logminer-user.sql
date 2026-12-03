@@ -29,11 +29,14 @@
 ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
 
 -- c) Recommended, per protected table (in a multitenant database: run in the
---    PDB): log the primary key with every UPDATE. This is what lets the
---    connector recognise an UPDATE that changes part of a composite key
---    without having to read the table again. Skip it for tables whose primary
---    key is a single column or never updated.
-
+--    PDB): log the primary key with every change. Two things depend on it:
+--    * recognising an UPDATE that changes part of a composite key without
+--      having to read the table again;
+--    * for a table with CLOB, NCLOB or BLOB columns, finding the row a large
+--      LOB write belongs to. Without it every such write makes the connector
+--      read the whole table again (rootkey.oracle.logminer_resync).
+--    Skip it only for tables without LOB columns whose primary key is a single
+--    column or never updated.
 -- ALTER TABLE hr.assignments ADD SUPPLEMENTAL LOG DATA (PRIMARY KEY) COLUMNS;
 
 -- ────────────────────────────────────────────────────────────────────────────
@@ -75,6 +78,9 @@ GRANT SELECT ON gv_$transaction    TO c##rootkey_miner CONTAINER = ALL;
 
 -- Lets the common user see, from the root, the rows of those views that
 -- belong to the PDBs (open transactions, changes).
+-- Narrowing this to (CDB$ROOT, <your PDB>) works with the connector but does
+-- NOT limit what LogMiner returns: V$LOGMNR_CONTENTS still shows every PDB
+-- (observed on 21c XE and 26ai Free).
 ALTER USER c##rootkey_miner SET CONTAINER_DATA = ALL CONTAINER = CURRENT;
 
 -- ────────────────────────────────────────────────────────────────────────────

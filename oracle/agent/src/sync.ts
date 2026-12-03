@@ -18,7 +18,6 @@ import type { StateStore, TableState } from "./state";
 // Stable log markers for alerting. See README → "Observability".
 export const EVENT_DEAD_LETTER = "rootkey.record.dead_letter";
 export const EVENT_COLUMN_SKIPPED = "rootkey.oracle.column_skipped";
-export const EVENT_COLUMN_DROPPED = "rootkey.oracle.column_dropped_by_api";
 export const EVENT_MASS_DELETE = "rootkey.oracle.mass_delete_suspected";
 
 // Upper bound on one request body, on top of the record count. The count alone
@@ -288,10 +287,9 @@ export async function fullScan(
   // Reported on full scans only (startup and the periodic one) — once per poll
   // would bury every other log line.
   for (const col of plan.skipped) {
-    log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.dataType}"`);
-  }
-  for (const column of plan.dropped) {
-    log.warn(`${EVENT_COLUMN_DROPPED}: table=${name} column="${column}"`);
+    log.warn(
+      `${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.dataType}" reason=${col.reason}`,
+    );
   }
 
   // The generation is persisted before the scan starts. A scan that aborts

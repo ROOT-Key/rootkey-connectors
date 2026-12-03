@@ -1,6 +1,6 @@
 import oracledb from "oracledb";
 import type { Config } from "./config";
-import { Cell, rowIdSql, ScanPlan, TableMeta } from "./schema";
+import { Cell, keyBinds, keySql, rowIdSql, ScanPlan, TableMeta } from "./schema";
 
 // The part of the database the sync logic depends on. Kept as an interface so
 // sync.ts can be tested without a database.
@@ -13,6 +13,10 @@ export interface SourceDb {
   // The current values of the rows at these ROWIDs, in no particular order.
   // A ROWID that no longer holds a row simply yields nothing.
   fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]>;
+  // The current values of the rows with these keys (canonical text of each
+  // key column, in plan.keyColumns order; every key accepted by keyBinds()).
+  // A key that no longer exists simply yields nothing.
+  fetchByKeys(plan: ScanPlan, keys: string[][]): Promise<Cell[][]>;
   close(): Promise<void>;
 }
 
@@ -131,6 +135,14 @@ export async function openSource(cfg: Config["oracle"]): Promise<SourceDb> {
         }
       };
       return read(rowIds);
+    },
+
+    async fetchByKeys(plan: ScanPlan, keys: string[][]): Promise<Cell[][]> {
+      if (keys.length === 0) return [];
+      const binds: Record<string, string> = {};
+      keys.forEach((key, i) => Object.assign(binds, keyBinds(plan, key, i)));
+      const result = await connection.execute<Cell[]>(keySql(plan, keys.length), binds, options);
+      return result.rows ?? [];
     },
 
     async close(): Promise<void> {

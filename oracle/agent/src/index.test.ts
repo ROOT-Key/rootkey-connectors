@@ -25,6 +25,7 @@ function fakeDb(overrides: Partial<SourceDb> = {}): SourceDb & { close: jest.Moc
       yield ["100", "1", "Ana"];
     },
     fetchByRowIds: async () => [],
+    fetchByKeys: async () => [],
     close: jest.fn(async () => {}),
     ...overrides,
   } as SourceDb & { close: jest.Mock };

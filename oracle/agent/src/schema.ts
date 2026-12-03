@@ -29,6 +29,10 @@ interface PlannedColumn {
 export const MAX_COLUMNS = 100;
 export const MAX_STRING_BYTES = 65_536;
 
+export interface SkippedColumn extends ColumnMeta {
+  reason: "unsupported_type" | "reserved_name";
+}
+
 export interface ScanPlan {
   schema: string;
   table: string;
@@ -39,10 +43,9 @@ export interface ScanPlan {
   // Same order as the SELECT list, after the leading ORA_ROWSCN column.
   columns: PlannedColumn[];
   keyColumns: string[];
-  // Columns left out because their type cannot be represented (see README).
-  skipped: ColumnMeta[];
-  // Selected columns whose name the ROOTKey API drops on arrival.
-  dropped: string[];
+  // Columns left out: their type cannot be represented, or the ROOTKey API
+  // reserves their name (see README).
+  skipped: SkippedColumn[];
 }
 
 // The planned SELECT restricted to `count` rows by ROWID (binds :r0 … :rN).
@@ -54,10 +57,132 @@ export function rowIdSql(plan: ScanPlan, count: number): string {
   return `${plan.selectSql} WHERE t.ROWID IN (${binds})`;
 }
 
-// The API strips these from a record: keys reserved for its own metadata, and
-// a guard against prototype pollution.
-function isDroppedByApi(column: string): boolean {
-  return column.startsWith("__") || column.includes("constructor");
+// One bind set per key (see keySql). `undefined` when a key value is not in the
+// plain form the lookup can compare exactly; the caller then reads the table
+// instead of guessing.
+export function keyBinds(
+  plan: ScanPlan,
+  key: Array<string | null>,
+  index: number,
+): Record<string, string> | undefined {
+  const binds: Record<string, string> = {};
+  for (const [j, name] of plan.keyColumns.entries()) {
+    const value = key[j];
+    if (value === null || value === undefined) return undefined;
+    const type = plan.columns.find((c) => c.name === name)!.dataType.toUpperCase();
+    if (type === "NUMBER") {
+      // A format mask shaped like the value itself: "-1234.50" -> "9999D99".
+      // Anything else (an exponent, a group separator) is not looked up.
+      const match = /^-?(\d*)(?:\.(\d+))?$/.exec(value);
+      if (!match || (match[1] === "" && match[2] === undefined)) return undefined;
+      const [, int, frac] = match;
+      if (int.length + (frac?.length ?? 0) > 40) return undefined;
+      binds[`f${index}_${j}`] = "9".repeat(int.length) + (frac ? "D" + "9".repeat(frac.length) : "");
+    } else if (type === "DATE") {
+      if (!/^-?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(value)) return undefined;
+    } else if (type !== "VARCHAR2" && type !== "CHAR") {
+      return undefined;
+    }
+    binds[`k${index}_${j}`] = value;
+  }
+  return binds;
+}
+
+// The planned SELECT restricted to `count` rows by the value of their key
+// (binds :k<i>_<j>, and :f<i>_<j> for the format mask of a NUMBER). Used for
+// changes the redo log reports without a ROWID. The key is compared in its own
+// type, so the lookup goes through the primary-key index.
+export function keySql(plan: ScanPlan, count: number): string {
+  const one = (i: number): string =>
+    plan.keyColumns
+      .map((name, j) => {
+        const type = plan.columns.find((c) => c.name === name)!.dataType.toUpperCase();
+        const bind = `:k${i}_${j}`;
+        const value =
+          type === "NUMBER"
+            ? `TO_NUMBER(${bind}, :f${i}_${j}, 'NLS_NUMERIC_CHARACTERS=''.,''')`
+            : type === "DATE"
+              ? `TO_DATE(${bind}, '${DATE_FMT}')`
+              : bind;
+        return `t.${quote(name)} = ${value}`;
+      })
+      .join(" AND ");
+  return `${plan.selectSql} WHERE ${Array.from({ length: count }, (_, i) => `(${one(i)})`).join(" OR ")}`;
+}
+
+// The value of every key column from the WHERE clause LogMiner writes for a
+// LOB locator selection, in plan.keyColumns order and in the same canonical
+// text MINE_VALUE returns:
+//
+//   select "BODY" into loc_c from "HR"."DOCS"
+//    where "DAY" = TO_DATE(' 2024-02-29T00:00:00', 'SYYYY-MM-DD"T"HH24:MI:SS')
+//      and "CODE" = 'AB  ' and "N" = '.5' for update;
+//
+// LogMiner offers these values nowhere else (MINE_VALUE returns NULL for this
+// operation). The clause only names the key when the table has primary-key
+// supplemental logging. Anything not understood to the last character yields
+// `undefined`, and the caller reads the table instead.
+export function parseLobLocatorKey(plan: ScanPlan, sqlRedo: string | null): string[] | undefined {
+  if (!sqlRedo) return undefined;
+  const from = ` from ${quote(plan.schema)}.${quote(plan.table)} where `;
+  const start = sqlRedo.indexOf(from);
+  if (start < 0) return undefined;
+  let rest = sqlRedo.slice(start + from.length);
+  const found = new Map<string, string>();
+
+  const literal = (): string | undefined => {
+    const match = /^'((?:[^']|'')*)'/.exec(rest);
+    if (!match) return undefined;
+    rest = rest.slice(match[0].length);
+    return match[1].replace(/''/g, "'");
+  };
+
+  for (;;) {
+    const column = /^"([^"]+)" = /.exec(rest);
+    if (!column) return undefined;
+    rest = rest.slice(column[0].length);
+    let value: string | undefined;
+    if (rest.startsWith("TO_DATE(")) {
+      rest = rest.slice("TO_DATE(".length);
+      value = literal();
+      if (value === undefined || !rest.startsWith(`, '${DATE_FMT}')`)) return undefined;
+      rest = rest.slice(`, '${DATE_FMT}')`.length);
+      // The S of SYYYY renders as a space for AD years.
+      value = value.replace(/^ /, "");
+    } else {
+      value = literal();
+      if (value === undefined) return undefined;
+    }
+    found.set(column[1], value);
+    if (rest.startsWith(" and ")) {
+      rest = rest.slice(" and ".length);
+      continue;
+    }
+    if (/^ for update;\s*$/.test(rest)) break;
+    return undefined;
+  }
+
+  const key = plan.keyColumns.map((name) => found.get(name));
+  return key.every((value) => value !== undefined) ? (key as string[]) : undefined;
+}
+
+// Names the ROOTKey API refuses in a record: it answers 400 for the whole
+// record, so a column with such a name is never sent. This mirrors the API's
+// own rule exactly, including its case sensitivity: an ordinary upper-case
+// Oracle name such as CONSTRUCTOR_ID is fine, a quoted lower-case
+// "constructor_id" is not.
+const RESERVED_NAMES = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "eval",
+  "Function",
+  "setTimeout",
+  "setInterval",
+]);
+
+export function isReservedName(column: string): boolean {
+  return RESERVED_NAMES.has(column) || column.startsWith("__") || column.includes("constructor");
 }
 
 // A value as it arrives from the driver. Everything except BLOB is converted to
@@ -172,12 +297,16 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
 
   const columns: PlannedColumn[] = [];
   const expressions: string[] = [];
-  const skipped: ColumnMeta[] = [];
+  const skipped: SkippedColumn[] = [];
   for (const col of meta.columns) {
     if (excluded.has(col.name)) continue;
+    if (isReservedName(col.name)) {
+      skipped.push({ ...col, reason: "reserved_name" });
+      continue;
+    }
     const expr = selectExpression(col);
     if (!expr) {
-      skipped.push(col);
+      skipped.push({ ...col, reason: "unsupported_type" });
       continue;
     }
     columns.push({ name: col.name, kind: expr.kind, dataType: col.dataType.toUpperCase() });
@@ -195,6 +324,12 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
     const col = byName.get(name);
     if (!col) throw new Error(`${fullName}: key column "${name}" does not exist`);
     if (excluded.has(name)) throw new Error(`${fullName}: key column "${name}" cannot be excluded`);
+    if (isReservedName(name)) {
+      throw new Error(
+        `${fullName}: key column "${name}" has a name the ROOTKey API reserves and cannot be sent. ` +
+          `Set keyColumns to other column(s) that uniquely identify a row.`,
+      );
+    }
     if (LOB_TYPES.has(col.dataType.toUpperCase()) || !columns.some((c) => c.name === name)) {
       throw new Error(`${fullName}: key column "${name}" has unsupported type ${col.dataType}`);
     }
@@ -214,7 +349,6 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
     columns,
     keyColumns,
     skipped,
-    dropped: columns.map((c) => c.name).filter(isDroppedByApi),
   };
 }
 
