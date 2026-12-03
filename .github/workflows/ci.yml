@@ -31,6 +31,9 @@ jobs:
           - name: postgres agent
             slug: postgres-agent
             path: postgres/agent
+          - name: oracle agent
+            slug: oracle-agent
+            path: oracle/agent
 
     defaults:
       run:
