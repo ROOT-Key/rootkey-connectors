@@ -4,6 +4,7 @@ import {
   formatLsn,
   fromLookup,
   hashData,
+  isReservedName,
   keyFromText,
   lookupSql,
   oversizedValue,
@@ -110,7 +111,7 @@ describe("buildScanPlan", () => {
     ]);
   });
 
-  it("honours excludeColumns and keyColumns and reports names the API drops", () => {
+  it("honours excludeColumns and keyColumns and leaves out names the API reserves", () => {
     const plan = buildScanPlan(
       { ...TABLE, keyColumns: ["a", "b"], excludeColumns: ["secret"] },
       meta(
@@ -119,14 +120,38 @@ describe("buildScanPlan", () => {
           col("b", "text", { notNull: true }),
           col("secret", "text"),
           col("__v", "int4"),
-          col("constructor_id", "int4"),
+          col("constructor_name", "text"),
+          col("prototype", "text"),
+          col("eval", "text"),
+          col("evaluation", "text"),
         ],
         { primaryKey: [] },
       ),
     );
-    expect(plan.columns.map((c) => c.name)).toEqual(["a", "b", "__v", "constructor_id"]);
+    expect(plan.columns.map((c) => c.name)).toEqual(["a", "b", "evaluation"]);
+    expect(plan.expressions).toHaveLength(3);
     expect(plan.keyColumns).toEqual(["a", "b"]);
-    expect(plan.dropped).toEqual(["__v", "constructor_id"]);
+    expect(plan.reserved).toEqual(["__v", "constructor_name", "prototype", "eval"]);
+  });
+
+  it.each(["__proto__", "constructor", "prototype", "eval", "Function", "setTimeout", "setInterval", "__x", "my_constructor_id"])(
+    "treats %s as a reserved name",
+    (name) => expect(isReservedName(name)).toBe(true),
+  );
+
+  it.each(["_x", "Constructor", "function", "evaluate", "id"])("does not treat %s as reserved", (name) =>
+    expect(isReservedName(name)).toBe(false),
+  );
+
+  it("refuses a key column with a reserved name", () => {
+    expect(() =>
+      buildScanPlan({ ...TABLE, keyColumns: ["__id"] }, meta([col("__id", "int4", { notNull: true })], { primaryKey: [] })),
+    ).toThrow(/key column "__id" has a name the ROOTKey API reserves/);
+  });
+
+  it("does not count reserved-name columns towards the 100-column limit", () => {
+    const cols = [ID, ...Array.from({ length: 99 }, (_, i) => col(`c${i}`, "text")), col("__extra", "text")];
+    expect(buildScanPlan(TABLE, meta(cols)).columns).toHaveLength(100);
   });
 
   it("changes its fingerprint with the shape of the records", () => {

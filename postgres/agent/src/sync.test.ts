@@ -4,7 +4,6 @@ import * as path from "path";
 import { FatalError, PermanentError } from "./errors";
 import { StateStore } from "./state";
 import {
-  EVENT_COLUMN_DROPPED,
   EVENT_COLUMN_SKIPPED,
   EVENT_DEAD_LETTER,
   EVENT_MASS_DELETE,
@@ -154,17 +153,19 @@ describe("full scan", () => {
     expect(stats.deleted).toBe(2);
   });
 
-  it("reports skipped and dropped columns once per plan", async () => {
-    table.meta.columns.push(column("geom", "geometry", { baseSchema: "public" }), column("__v", "int4"));
+  it("reports skipped and reserved-name columns once per plan, and sends neither", async () => {
+    table.meta.columns.push(column("geom", "geometry", { baseSchema: "public" }), column("constructor_name", "text"));
     const d = deps();
-    // What the planned SELECT returns: id, v, __v (geom is skipped), then the key.
-    d.db.scanPage = async () => [["1", "a", "5", "1"]];
+    // What the planned SELECT returns: id, v (geom and constructor_name are left out), then the key.
+    d.db.scanPage = async () => [["1", "a", "1"]];
     await syncTable(d, TABLE, opts());
     await syncTable(d, TABLE, opts());
     expect(out.lines.filter((l) => l.includes("column_"))).toEqual([
-      `${EVENT_COLUMN_SKIPPED}: table=shop.orders column="geom" type="geometry"`,
-      `${EVENT_COLUMN_DROPPED}: table=shop.orders column="__v"`,
+      `${EVENT_COLUMN_SKIPPED}: table=shop.orders column="geom" type="geometry" reason=unsupported_type`,
+      `${EVENT_COLUMN_SKIPPED}: table=shop.orders column="constructor_name" reason=reserved_name`,
     ]);
+    const sent = api.sent().find((r) => r.operation === "upsert");
+    expect(sent && sent.operation === "upsert" && Object.keys(sent.data)).toEqual(["id", "v"]);
   });
 
   it("never sends a delete when the scan fails half-way", async () => {
@@ -188,6 +189,22 @@ describe("full scan", () => {
 });
 
 describe("delivery", () => {
+  it("splits a batch the API finds too large (413) and delivers every record, with no dead letter", async () => {
+    // Nothing is applied on a 413: the body was refused before the route.
+    api.fail = (records) =>
+      records.length > 1 ? new PermanentError("ROOTKey API rejected the records with 413 from /api-v1/connectors/records: payload_too_large") : undefined;
+    const stats = await sync();
+    expect(stats).toMatchObject({ sent: 3, deadLettered: 0 });
+    expect(api.live("rk_conn_orders")).toEqual(["1", "2", "3"]);
+    expect(api.calls.map((c) => c.records.length)).toEqual([3, 2, 1, 1, 1]);
+    expect(out.lines.some((l) => l.includes(EVENT_DEAD_LETTER))).toBe(false);
+    // Delivered means stored as delivered: the next scan sends nothing.
+    api.fail = undefined;
+    api.calls = [];
+    await sync();
+    expect(api.calls).toHaveLength(0);
+  });
+
   it("bisects a refused batch and dead-letters only the bad record", async () => {
     api.fail = (records) =>
       records.some((r) => r.key === "2") ? new PermanentError("400 records[?] bad") : undefined;

@@ -45,10 +45,11 @@ Why `scan` has no cheaper incremental step: PostgreSQL keeps no per-row change s
 - **The whole database's WAL is decoded**, not only the protected tables'. A database that writes heavily to other tables costs decoding time on every cycle even when nothing protected changed (the agent still moves the slot forward, so that WAL is not retained).
 - **A transaction that stays open holds the slot's WAL back** (not the delivery of other transactions): the slot cannot release WAL older than the oldest transaction still running. Creating the slot on the first cycle also waits for the transactions open at that moment to end.
 - **`TRUNCATE` or a column change on a protected table** triggers one full read of that table.
+- **A failover costs one full read**, unless the slot survives it. The agent creates an ordinary slot, which exists on the primary only: after a promotion it reports `rootkey.postgres.replication_gap`, creates a new slot and reads every table again (nothing is lost; rows are compared, only differences are sent). On PostgreSQL 17+ you can avoid that by creating the slot yourself, before the agent's first run, as a failover slot — `SELECT pg_create_logical_replication_slot('rootkey_connector', 'pgoutput', false, false, true);` — with slot synchronisation configured on the standby (`sync_replication_slots = on`, `hot_standby_feedback = on`, a physical slot, `dbname` in `primary_conninfo`). In every case the standby must run with `wal_level = logical`.
 
 ### What was verified, and what was not
 
-Verified end to end against a real PostgreSQL **16** server (single instance, `wal_level = logical`), with the roles and publication created by the scripts in [`sql/`](sql/) and a stand-in for the ROOTKey endpoint that enforces the wire contract — in **both** modes unless noted:
+Verified end to end against real PostgreSQL servers — everything below on **16**, and the core flow of both modes (153 checks: initial load, changes, key updates, TOAST, `TRUNCATE`, restart, outage, slot loss, refusals) on **13.23, 14.25, 15.20, 17.12 and 18.7** as well — single instance, `wal_level = logical`, with the roles and publication created by the scripts in [`sql/`](sql/) and a stand-in for the ROOTKey endpoint that enforces the wire contract — in **both** modes unless noted:
 
 - initial load of five tables (25,000-row table paged in pages of 1,000; composite key; quoted mixed-case identifiers; a partitioned table);
 - INSERT, UPDATE and DELETE with single and composite keys, made from a session with another `TimeZone` and `DateStyle`; exactly the changed records were sent;
@@ -60,18 +61,26 @@ Verified end to end against a real PostgreSQL **16** server (single instance, `w
 - the renderings listed under [How column values are encoded](#how-column-values-are-encoded), including `NaN`, `Infinity`, `-infinity`, a BC date and values beyond 2^53;
 - `logical` only: 3,000 concurrent transactions during the initial load; 12,000 single-row transactions in one cycle (several read windows); one transaction of 150,000 changes; a table with `REPLICA IDENTITY FULL` and `keyColumns`; adding a column; the slot dropped while the agent was stopped, dropped and re-created by someone else, and invalidated by `max_slot_wal_keep_size` — each detected, followed by a resync that sent only the differences; WAL written only to unpublished tables (the slot still advances); a separate replication role; and the refusals — `wal_level` not `logical`, publication missing or not publishing deletes, table not in it, partitioned table without `publish_via_partition_root`, view, no key, nullable key, key outside the replica identity, `REPLICA IDENTITY NOTHING`, missing `SELECT`, missing `REPLICATION` — each with nothing delivered and no slot created;
 - TLS with `POSTGRES_SSL_MODE=require`, and `verify-full` with a CA file (accepted with a matching host name, refused without).
+- **the Docker image and [`docker-compose.example.yml`](docker-compose.example.yml)** as they are in this folder: the image builds, the container runs as uid 1000 with a read-only filesystem, no capabilities and `no-new-privileges`, reads its secrets from files, and delivered the initial load and later changes in both modes (in `logical`, after `sql/create-replication-user.sql`). The host user was `root` (uid 0), which is how the file-permission rule in [Quick start](#quick-start) was found: with `chmod 600` on the secret files the container stopped with `EACCES`;
+- **`scan` against a hot standby** (streaming replication, 16): initial load, exact changes after replay, an untouched TOASTed column, the safety valve, restart — and no write attempted on the standby;
+- **failover** (`logical`, standby promoted while the agent was running). On 16, with the slot the agent creates: the agent logged `rootkey.postgres.replication_gap` (`the slot no longer exists`), created a new slot on the new primary and read the tables again; what ROOTKey held afterwards equalled the tables, including the changes made around the promotion. On 17 with a slot created by the DBA with `failover => true` and already synchronised to the standby (`sync_replication_slots = on`): no gap and no full read — the agent continued from the synchronised slot and delivered exactly the pending changes. When the promotion came before the slot was synchronised (still marked temporary on the standby), the result was the gap and the full read again. The standby needs `wal_level = logical` too, or the agent refuses to start against it once promoted;
+- **synchronous replication with a stalled standby** (`synchronous_standby_names` set, standby paused, three commits waiting): the cycle failed after 10 s with `transactions found in the WAL are still not visible to readers`, nothing was sent and the slot did not move; once the standby resumed, the three rows were delivered once;
+- **PgBouncer 1.26 in session mode**, both capture modes, with other sessions of the same role on the pooler and role-level defaults that differ from the agent's settings: every record identical to those of an agent connected directly. Transaction mode is **not** supported — see [Limitations](#limitations--read-before-deploying);
+- **`citext`, `ltree`, `hstore`** columns (and `citext[]`, `ltree[]`, a `citext` primary key), with the extensions installed in a schema outside the `search_path`: same hashes in both modes and from a second agent in another session; rewriting an `hstore` with its keys in another order sends nothing;
+- **reserved column names**: a table with columns `constructor_name` and `__v` — both left out, `rootkey.postgres.column_skipped … reason=reserved_name` logged, the rest of each row delivered and no request refused.
 
 Measured on the test machine, with the database and the stand-in endpoint on the same host (so these are the agent's own ceiling, not what a network and the real API will give): initial load of 25,000 rows in 0.9 s; a `scan` cycle over 25,000 unchanged rows in 0.34 s; an idle `logical` cycle in 0.05 s; one transaction of 150,000 changes turned into 30,000 records in 3 s.
 
 **Not verified — test these in your own environment before relying on them:**
 
-- **Other PostgreSQL versions (13, 14, 15, 17, 18) and managed services** (Amazon RDS / Aurora, Cloud SQL, Azure, …). The agent only uses catalog columns and functions documented since PostgreSQL 13, and the notes for managed services in the SQL scripts come from their documentation, not from a test.
-- **`scan` mode against a hot standby.** Nothing in it writes, and the reported WAL position switches to the replay position in recovery, but it has only run against a primary.
-- **Failover.** After a failover the slot normally does not exist on the new primary; the agent then reports a gap and reads the tables again. With PostgreSQL 17 failover slots the synchronised slot may be at another position than the one the agent confirmed, which it also treats as a gap. Neither was staged.
-- **Synchronous replication.** A transaction is in the WAL slightly before other sessions can see its rows, and with synchronous replication for as long as the standby takes to confirm. The agent checks, on the snapshot it reads rows with, that every transaction it found in the WAL is visible, and waits (up to 10 s, then fails the cycle and retries) if not. The check itself was verified against in-progress and committed transactions; a stalled synchronous standby was not staged.
-- **Connection poolers.** The agent sets session parameters after connecting, so it needs a direct connection or a pooler in *session* mode. PgBouncer in transaction mode will not work reliably.
-- **Extension types** `citext`, `ltree` and `hstore` are sent as their text form by rule, without a test database that had them installed.
-- **Building the Docker image.** The `Dockerfile` is a plain two-stage Node.js 22 build, but the test environment could not reach the npm registry from inside a build, so the image itself was not built; the agent was run from `npm run build` output on Node.js 22.
+- **Managed services** (Amazon RDS / Aurora, Cloud SQL, Azure, …). The notes for them in the SQL scripts come from their documentation, not from a test. Their failover, parameter groups and replication roles differ from a self-managed server.
+- **Minor versions other than the ones named above**, and PostgreSQL 12 or earlier (not supported).
+- **Failover managed by a cluster manager** (Patroni, repmgr, pg_auto_failover) and **cascading or logical-replication standbys**: failover was staged by hand with `pg_promote()` on one streaming standby.
+- **Synchronous replication across more than one standby, or `synchronous_commit = remote_apply` under real network delay**: one paused standby was staged.
+- **Poolers other than PgBouncer** (Pgpool-II, Odyssey, RDS Proxy, Supavisor): use a direct connection unless you have tested yours.
+- **Extensions other than `citext`, `ltree` and `hstore`**, and other versions of these three than the ones shipped with PostgreSQL 16.
+- **The real ROOTKey API and a real network.** Every run used a stand-in endpoint on the same host that enforces the documented contract; throughput figures are the agent's own ceiling.
+- **Docker hosts other than Linux with the default bridge network** (Docker Desktop, rootless Docker, Podman, SELinux-enforcing hosts): file ownership of bind-mounted secrets behaves differently there.
 
 If any of this matters for a table, run a periodic full comparison as a safety net in `logical` mode too (`FULL_SCAN_INTERVAL_MINUTES`, e.g. `10080` for weekly).
 
@@ -131,7 +140,7 @@ The valve applies to deletions *inferred* by a full scan — every cycle in `sca
 - **At most 100 records per request** (`BATCH_SIZE`).
 - **A schema change re-versions the table.** Adding, dropping, renaming or retyping a column changes every row's hash, so every row is sent once more as a new version.
 - **One database per agent, one agent per state directory.** Two agents sharing a state volume would both send every change; two agents in `logical` mode need two slots (`REPLICATION_SLOT`).
-- **Direct connection or session pooling** — see above.
+- **Direct connection, or a pooler in session mode. Not PgBouncer in transaction (or statement) mode.** The agent pins its session settings with `SET` after connecting, and a transaction-mode pooler hands each statement to whichever server connection is free. PgBouncer carries `DateStyle`, `TimeZone` and `IntervalStyle` over to that connection, but not `bytea_output`, `extra_float_digits` or `search_path`. Measured with PgBouncer 1.26, three other sessions of the same role on the pool and role defaults `bytea_output = escape`, `extra_float_digits = 0`: about half of the agent's statements ran with those defaults instead of its own, and `scan` mode sent 229 versions of rows where a direct agent sent 118 — the same rows flipping between two renderings. With nobody else on the pool, or with server defaults for those settings, the same test passed, which is why a short trial will not show the problem. `logical` mode additionally needs its slot calls on one connection.
 - **Do not change the key of a table once it is protected.** ROOTKey identifies a record by the key string the agent sends; changing `keyColumns` would make every row a new record.
 
 ### Columns that are skipped
@@ -140,18 +149,18 @@ The agent sends a column only if it can render its value as text in a form that 
 
 | Column | Why it is not sent | What you see |
 |---|---|---|
-| Composite (row) types, and arrays of them | Their text form nests the output of other types without a fixed contract. | `rootkey.postgres.column_skipped`, once per table and again when its columns change |
+| Composite (row) types, and arrays of them | Their text form nests the output of other types without a fixed contract. | `rootkey.postgres.column_skipped … reason=unsupported_type`, once per table and again when its columns change |
 | Types from extensions or user-defined base types (PostGIS `geometry`, `vector`, …), other than `citext`, `ltree`, `hstore` | The output format belongs to the extension and may change between its versions; a hash over it would report changes that did not happen. | same |
 | `regclass` and the other `reg*` types, `xid`, `tid`, `aclitem`, `pg_node_tree`, … | Internal identifiers whose rendering depends on the session or the database. | same |
 | Arrays of `money`, ranges of user-defined types | Rendered with the server's locale or by code outside PostgreSQL's core. | same |
 | Any column listed in `excludeColumns` | You asked for it. It is left out of the query itself. | nothing |
-| A column whose name starts with `__` or contains `constructor` | The agent sends it, but the ROOTKey API drops it on arrival (reserved names). | `rootkey.postgres.column_dropped_by_api`, likewise |
+| A column whose name the ROOTKey API reserves: it starts with `__`, contains `constructor`, or is exactly `prototype`, `eval`, `Function`, `setTimeout` or `setInterval` (case-sensitive) | The API refuses a record that carries such a name (`400`), so the column is left out of the query, like an excluded column. | `rootkey.postgres.column_skipped … reason=reserved_name`, likewise |
 
-If the content of a skipped column must be protected, expose it in a supported type — for a geometry, for example, a generated column holding `ST_AsEWKT(geom)`. To silence a warning you have reviewed, add the column to `excludeColumns`. A key column of a skipped type is refused.
+If the content of a skipped column must be protected, expose it in a supported type — for a geometry, for example, a generated column holding `ST_AsEWKT(geom)`. To silence a warning you have reviewed, add the column to `excludeColumns`. A key column of a skipped type is refused. So is a key column with a reserved name: the agent refuses the table and asks for other `keyColumns`. To protect the content of a column with a reserved name, expose it under another name — a generated column, for example (`ALTER TABLE t ADD COLUMN ctor_name text GENERATED ALWAYS AS (constructor_name) STORED`).
 
 ## Prerequisites
 
-- PostgreSQL **13 or later** (verified on 16).
+- PostgreSQL **13 or later** (verified on 13, 14, 15, 16, 17 and 18).
 - **`scan` mode:** a role that can connect and `SELECT` the tables — [`sql/create-connector-user.sql`](sql/create-connector-user.sql). Nothing else.
 - **`logical` mode**, in addition — [`sql/create-replication-user.sql`](sql/create-replication-user.sql):
   - `wal_level = logical` on the primary (changing it needs a restart), with a free replication slot (`max_replication_slots`, `max_wal_senders`);
@@ -190,8 +199,10 @@ printf '%s' 'the-database-password' > secrets/postgres_password
 ```
 
 ```bash
-chmod 600 secrets/*
+chmod 644 secrets/*
 ```
+
+The agent runs as an unprivileged user inside the container (uid 1000) and has to read these files; the `secrets` directory itself stays `700`, which is what keeps other users of the host away from them. With `chmod 600` the agent can read them only if your own uid happens to be 1000 — as `root`, or any other user, it stops with `EACCES: permission denied, open '/run/secrets/…'`.
 
 ```bash
 docker compose -f docker-compose.example.yml up -d --build
@@ -226,7 +237,7 @@ docker compose -f docker-compose.example.yml up -d --build
 | `MAX_RECORD_BYTES` | no | `1048576` | Rows larger than this are dead-lettered. Cannot exceed 1 MB. |
 | `STATE_DIR` | no | `/var/lib/rootkey-postgres` | Where hashes, the slot position and the dead-letter file are kept. Must be persistent. About 140 bytes per protected row. |
 
-`POSTGRES_TABLES` is JSON: one entry per table, names used exactly as written (so quoted, mixed-case identifiers work).
+`POSTGRES_TABLES` is JSON: one entry per table, names used exactly as written (so quoted, mixed-case identifiers work). In a `.env` file read by Docker Compose, an unquoted value ends at ` #` and `$NAME` is substituted: if a schema, table or column name contains either, put the whole JSON in single quotes (writing a single quote inside it as `\'`).
 
 ```json
 [
@@ -294,6 +305,7 @@ A batch holds at most 100 records and is applied in array order. What the agent 
 | `401`, `403`, `404`, `410` | The connector is refused: wrong key, a key of a connector that is not a PostgreSQL connector (403), wrong endpoint, or its ROOTKey table deleted or paused (410). Stop the cycle, retry next cycle. Never dead-lettered. |
 | `408`, `425`, `429`, `5xx` | Retry with backoff. `429` means the organisation's quota is exceeded. |
 | `400`, any other `4xx` | A record is unacceptable. The records before it in the batch have already been applied. The batch is split and re-posted until the record is isolated, which is then dead-lettered. |
+| `413` | The request body is above the API's 5 MB limit; nothing was applied. The batch is split in half and each half re-posted, until it fits. The agent keeps a request below 4 MB of records (and a record below 1 MB), so this is not expected; a single record that still gets `413` is dead-lettered. |
 
 ### How column values are encoded
 
@@ -343,8 +355,7 @@ The agent logs to stdout/stderr. **Stable log markers** (use these for alerting)
 | `rootkey.postgres.replication_gap` | The slot is gone, invalidated, or not where the agent left it. A new slot was created and every table is being read again in full. | Any occurrence — check `max_slot_wal_keep_size` and who manages slots. |
 | `rootkey.postgres.table_truncated` | A `TRUNCATE` of a protected table was read from the WAL. The table is being compared in full (the safety valve applies). | Review. |
 | `rootkey.postgres.schema_changed` | `logical`: the columns or key of a table changed. The table is being read again in full. | Review if unexpected. |
-| `rootkey.postgres.column_skipped` | A column has an unsupported type and is not protected. | Review once. |
-| `rootkey.postgres.column_dropped_by_api` | A column's name is reserved by the API, which drops it. | Review once. |
+| `rootkey.postgres.column_skipped` | A column is not sent and not protected: `reason=unsupported_type`, or `reason=reserved_name` (the API refuses the name). Logged once per table and again when its columns change. | Review once. |
 
 A cycle that delivered something logs one line per table; a cycle with nothing to deliver logs nothing:
 
@@ -377,13 +388,14 @@ Within one poll interval the agent logs a `Synced public.orders … sent=1` line
 If nothing arrives:
 
 1. **Read the agent's log** — `docker compose -f docker-compose.example.yml logs -f`. Every failure mode has a marker from the table above, with the PostgreSQL or API error in the `reason`.
-2. **`table not found`** — the name's case does not match (use the JSON form of `POSTGRES_TABLES` for mixed-case names), or `POSTGRES_DATABASE` is not the database that holds it.
-3. **`no SELECT privilege`** / `permission denied for schema` — a grant of `create-connector-user.sql` is missing.
-4. **`no pg_hba.conf entry` / `self-signed certificate` / `Hostname/IP does not match certificate's altnames`** — the server's `pg_hba.conf` does not allow the agent's address, or the certificate cannot be verified: give the CA in `POSTGRES_SSL_CA_FILE` and use the host name the certificate was issued for, or lower `POSTGRES_SSL_MODE`.
-5. **`wal_level is "replica"`**, **`publication … does not exist`**, **`is not in publication`**, **`REPLICA IDENTITY …`** — a prerequisite of `logical` mode; the message names the statement that fixes it. See [`sql/create-replication-user.sql`](sql/create-replication-user.sql).
-6. **`permission denied to use replication slots`** — the role lacks `REPLICATION` (on RDS: `rds_replication`).
-7. **`replication slot … is active for PID …`** — another process is reading the same slot: a second agent, or a tool pointed at it. Each consumer needs its own slot.
-8. **`public.t has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
+2. **`EACCES: permission denied, open '/run/secrets/…'`** — the container's user (uid 1000) cannot read the secret files: `chmod 644 secrets/*` (the directory stays `700`).
+3. **`table not found`** — the name's case does not match (use the JSON form of `POSTGRES_TABLES` for mixed-case names), or `POSTGRES_DATABASE` is not the database that holds it.
+4. **`no SELECT privilege`** / `permission denied for schema` — a grant of `create-connector-user.sql` is missing.
+5. **`no pg_hba.conf entry` / `self-signed certificate` / `Hostname/IP does not match certificate's altnames`** — the server's `pg_hba.conf` does not allow the agent's address, or the certificate cannot be verified: give the CA in `POSTGRES_SSL_CA_FILE` and use the host name the certificate was issued for, or lower `POSTGRES_SSL_MODE`.
+6. **`wal_level is "replica"`**, **`publication … does not exist`**, **`is not in publication`**, **`REPLICA IDENTITY …`** — a prerequisite of `logical` mode; the message names the statement that fixes it. See [`sql/create-replication-user.sql`](sql/create-replication-user.sql).
+7. **`permission denied to use replication slots`** — the role lacks `REPLICATION` (on RDS: `rds_replication`).
+8. **`replication slot … is active for PID …`** — another process is reading the same slot: a second agent, or a tool pointed at it. Each consumer needs its own slot.
+9. **`public.t has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
 
 ## Development
 

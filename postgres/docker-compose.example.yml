@@ -5,7 +5,8 @@
 #   printf '%s' 'rk_conn_…'  > secrets/key_public_orders     # one key per table
 #   printf '%s' 'rk_conn_…'  > secrets/key_billing_ledger
 #   printf '%s' '…'          > secrets/postgres_password
-#   chmod 600 secrets/*
+#   chmod 644 secrets/*     # read by the container's user (uid 1000); the 700
+#                           # directory is what keeps other host users out
 #   docker compose -f docker-compose.example.yml up -d --build
 
 services:

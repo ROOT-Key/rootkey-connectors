@@ -65,17 +65,20 @@ export interface ScanPlan {
   expressions: string[];
   // Columns left out because their type cannot be represented (see README).
   skipped: ColumnMeta[];
-  // Selected columns whose name the ROOTKey API drops on arrival.
-  dropped: string[];
+  // Columns left out because the ROOTKey API reserves their name.
+  reserved: string[];
   // Changes whenever the shape of the records does: a column added, dropped,
   // renamed or retyped, or a different key.
   fingerprint: string;
 }
 
-// The API strips these from a record: keys reserved for its own metadata, and
-// a guard against prototype pollution.
-function isDroppedByApi(column: string): boolean {
-  return column.startsWith("__") || column.includes("constructor");
+// Names the ROOTKey API does not store in a record (a guard against prototype
+// pollution): it refuses a record that carries one with 400, naming the
+// column. The agent therefore leaves such a column out of the query, like a
+// column of an unsupported type, and says so. Same rule as the API's.
+const RESERVED_NAMES = new Set(["__proto__", "constructor", "prototype", "eval", "Function", "setTimeout", "setInterval"]);
+export function isReservedName(column: string): boolean {
+  return RESERVED_NAMES.has(column) || column.startsWith("__") || column.includes("constructor");
 }
 
 // A value as it arrives from the driver. Every column is converted to text
@@ -226,8 +229,13 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
   const expressions: string[] = [];
   const skipped: ColumnMeta[] = [];
   const wraps = new Map<string, (ref: string) => string>();
+  const reserved: string[] = [];
   for (const col of meta.columns) {
     if (excluded.has(col.name)) continue;
+    if (isReservedName(col.name)) {
+      reserved.push(col.name);
+      continue;
+    }
     const how = rendering(col);
     if (!how) {
       skipped.push(col);
@@ -249,6 +257,12 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
     const col = byName.get(name);
     if (!col) throw new Error(`${fullName}: key column "${name}" does not exist`);
     if (excluded.has(name)) throw new Error(`${fullName}: key column "${name}" cannot be excluded`);
+    if (isReservedName(name)) {
+      throw new Error(
+        `${fullName}: key column "${name}" has a name the ROOTKey API reserves and cannot be sent. ` +
+          `Expose the key under another name (a generated column, for example) and name it in keyColumns.`,
+      );
+    }
     if (!wraps.has(name)) {
       throw new Error(`${fullName}: key column "${name}" has unsupported type ${col.type}`);
     }
@@ -271,7 +285,7 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
     keyColumns,
     expressions,
     skipped,
-    dropped: columns.map((c) => c.name).filter(isDroppedByApi),
+    reserved,
     fingerprint,
   };
 }

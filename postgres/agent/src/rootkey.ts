@@ -43,7 +43,11 @@ export type PostRecords = (
  *   - FatalError      401/403/404/410 — the connector itself is refused (bad
  *                     key, wrong connector type, wrong endpoint, its ROOTKey
  *                     table deleted or paused); stop.
- *   - PermanentError  other 4xx — this payload will never be accepted.
+ *   - PermanentError  other 4xx — this payload will never be accepted as it
+ *                     is. 400: a record in it is refused (the ones before it
+ *                     were applied). 413: the body is over the API's 5 MB
+ *                     limit and nothing was applied. In both cases the caller
+ *                     splits the batch and tries the halves.
  *   - Error           408/425/429/5xx or network failure — retry later.
  */
 export async function postRecords(

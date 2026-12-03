@@ -20,7 +20,6 @@ import type { StateStore, TableState } from "./state";
 // Stable log markers for alerting. See README → "Observability".
 export const EVENT_DEAD_LETTER = "rootkey.record.dead_letter";
 export const EVENT_COLUMN_SKIPPED = "rootkey.postgres.column_skipped";
-export const EVENT_COLUMN_DROPPED = "rootkey.postgres.column_dropped_by_api";
 export const EVENT_MASS_DELETE = "rootkey.postgres.mass_delete_suspected";
 
 // Upper bound on one request body, on top of the record count. The count alone
@@ -303,10 +302,10 @@ export async function fullScan(
   const before = store.getTable(id);
   if (before.fingerprint !== plan.fingerprint) {
     for (const col of plan.skipped) {
-      log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.type}"`);
+      log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.type}" reason=unsupported_type`);
     }
-    for (const column of plan.dropped) {
-      log.warn(`${EVENT_COLUMN_DROPPED}: table=${name} column="${column}"`);
+    for (const column of plan.reserved) {
+      log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${column}" reason=reserved_name`);
     }
   }
 
