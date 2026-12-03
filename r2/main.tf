@@ -113,9 +113,9 @@ resource "cloudflare_workers_secret" "rootkey_api_key" {
 # ─── Queue → Worker wiring ─────────────────────────────────────────────────────
 
 resource "cloudflare_queue_consumer" "events" {
-  account_id = var.cloudflare_account_id
-  queue_id   = cloudflare_queue.events.id
-  type       = "worker"
+  account_id  = var.cloudflare_account_id
+  queue_id    = cloudflare_queue.events.id
+  type        = "worker"
   script_name = cloudflare_workers_script.connector.script_name
 
   settings = {
