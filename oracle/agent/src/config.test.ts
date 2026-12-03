@@ -13,18 +13,53 @@ const BASE = {
 
 describe("parseTables", () => {
   it("parses a comma list and upper-cases the names", () => {
-    expect(parseTables(" hr.employees , Fin.Invoices ,")).toEqual([
-      { schema: "HR", table: "EMPLOYEES" },
-      { schema: "FIN", table: "INVOICES" },
+    expect(parseTables(" hr.employees ,", "k")).toEqual([
+      { schema: "HR", table: "EMPLOYEES", apiKey: "k" },
     ]);
+  });
+
+  it("gives every table its own key, inline or from a file", () => {
+    const raw = JSON.stringify([
+      { schema: "HR", table: "A", apiKey: "rk_a" },
+      { schema: "HR", table: "B", apiKeyFile: "/run/secrets/b" },
+      { schema: "HR", table: "C" },
+    ]);
+    const read = jest.fn().mockReturnValue("rk_b");
+    expect(parseTables(raw, "rk_fallback", read).map((t) => t.apiKey)).toEqual([
+      "rk_a",
+      "rk_b",
+      "rk_fallback",
+    ]);
+    expect(read).toHaveBeenCalledWith("/run/secrets/b");
+  });
+
+  it("reads apiKeyFile from disk", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-cfg-"));
+    const file = path.join(dir, "key");
+    fs.writeFileSync(file, "rk_file\n");
+    const raw = JSON.stringify([{ schema: "HR", table: "A", apiKeyFile: file }]);
+    expect(parseTables(raw)[0].apiKey).toBe("rk_file");
+    fs.rmSync(dir, { recursive: true });
+  });
+
+  it("refuses two tables with the same key without printing it", () => {
+    const err = (() => {
+      try {
+        parseTables("hr.a,hr.b", "rk_conn_secret");
+      } catch (e) {
+        return e as Error;
+      }
+    })();
+    expect(err?.message).toContain("HR.A and HR.B use the same Connector API Key");
+    expect(err?.message).not.toContain("rk_conn_secret");
   });
 
   it("parses the JSON form verbatim, with key and exclude columns", () => {
     const raw = JSON.stringify([
       { schema: "HR", table: "mixedCase", keyColumns: ["A", "B"], excludeColumns: ["SSN"] },
     ]);
-    expect(parseTables(raw)).toEqual([
-      { schema: "HR", table: "mixedCase", keyColumns: ["A", "B"], excludeColumns: ["SSN"] },
+    expect(parseTables(raw, "k")).toEqual([
+      { schema: "HR", table: "mixedCase", apiKey: "k", keyColumns: ["A", "B"], excludeColumns: ["SSN"] },
     ]);
   });
 
@@ -39,8 +74,16 @@ describe("parseTables", () => {
     ['[{"schema":"HR","table":"T","keyColumns":[]}]', "keyColumns must be a non-empty array"],
     ['[{"schema":"HR","table":"T","excludeColumns":["a\\"b"]}]', "invalid column in excludeColumns"],
     ["hr.t,HR.T", "twice"],
+    ['[{"schema":"HR","table":"T","apiKey":"a","apiKeyFile":"/f"}]', "both apiKey and apiKeyFile"],
+    ['[{"schema":"HR","table":"T","apiKey":7}]', "invalid apiKey"],
+    ['[{"schema":"HR","table":"T","apiKeyFile":""}]', "invalid apiKeyFile"],
+    ['[{"schema":"HR","table":"T","apiKey":" "}]', "empty API key"],
   ])("rejects %s", (raw, message) => {
-    expect(() => parseTables(raw)).toThrow(message);
+    expect(() => parseTables(raw, "k")).toThrow(message);
+  });
+
+  it("rejects a table left without a key", () => {
+    expect(() => parseTables("hr.t")).toThrow("HR.T has no Connector API Key");
   });
 });
 
@@ -49,14 +92,22 @@ describe("loadConfig", () => {
     const cfg = loadConfig(BASE);
     expect(cfg).toMatchObject({
       rootkeyApiUrl: "https://api.rootkey.ai",
-      rootkeyApiKey: "rk_conn_test",
-      rootkeyRecordsPath: "/api-v1/connectors/records/",
+      rootkeyRecordsPath: "/api-v1/connectors/records",
+      captureMode: "rowscn",
+      maxDeletePercent: 20,
       pollIntervalSeconds: 60,
       fullScanIntervalMinutes: 1440,
       batchSize: 100,
       maxRecordBytes: 1_048_576,
       stateDir: "/var/lib/rootkey-oracle",
-      tables: [{ schema: "HR", table: "EMPLOYEES" }],
+      tables: [{ schema: "HR", table: "EMPLOYEES", apiKey: "rk_conn_test" }],
+    });
+    // Without settings of its own, LogMiner uses the main connection.
+    expect(cfg.logminer).toEqual({
+      connectString: "db.example.com:1521/ORCLPDB1",
+      user: "rootkey_connector",
+      password: "pw",
+      skipPrerequisiteCheck: false,
     });
     expect(cfg.oracle).toEqual({
       connectString: "db.example.com:1521/ORCLPDB1",
@@ -104,6 +155,29 @@ describe("loadConfig", () => {
     });
   });
 
+  it("configures logminer mode with its own connection", () => {
+    const cfg = loadConfig({
+      ...BASE,
+      CAPTURE_MODE: " LogMiner ",
+      ORACLE_LOGMINER_CONNECT_STRING: "db.example.com:1521/ORCLCDB",
+      ORACLE_LOGMINER_USER: "c##rootkey_miner",
+      ORACLE_LOGMINER_PASSWORD: "mpw",
+      LOGMINER_SKIP_PREREQUISITE_CHECK: "true",
+      MAX_DELETE_PERCENT: "100",
+    });
+    expect(cfg.captureMode).toBe("logminer");
+    expect(cfg.logminer).toEqual({
+      connectString: "db.example.com:1521/ORCLCDB",
+      user: "c##rootkey_miner",
+      password: "mpw",
+      skipPrerequisiteCheck: true,
+    });
+    // The redo log carries the deletes, so the periodic full scan is opt-in.
+    expect(cfg.fullScanIntervalMinutes).toBe(0);
+    expect(cfg.maxDeletePercent).toBe(100);
+    expect(loadConfig({ ...BASE, LOGMINER_SKIP_PREREQUISITE_CHECK: "false" }).logminer.skipPrerequisiteCheck).toBe(false);
+  });
+
   it("reads secrets from *_FILE and drops only the trailing newline", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-cfg-"));
     const keyFile = path.join(dir, "key");
@@ -117,13 +191,17 @@ describe("loadConfig", () => {
       ORACLE_PASSWORD: undefined,
       ORACLE_PASSWORD_FILE: pwFile,
     });
-    expect(cfg.rootkeyApiKey).toBe("rk_from_file");
+    expect(cfg.tables[0].apiKey).toBe("rk_from_file");
     expect(cfg.oracle.password).toBe(" pw with spaces ");
     fs.rmSync(dir, { recursive: true });
   });
 
   it.each([
-    [{ ROOTKEY_API_KEY: "" }, "ROOTKEY_API_KEY (or ROOTKEY_API_KEY_FILE)"],
+    [{ ROOTKEY_API_KEY: "" }, "HR.EMPLOYEES has no Connector API Key"],
+    [{ CAPTURE_MODE: "cdc" }, 'CAPTURE_MODE must be "rowscn" or "logminer"'],
+    [{ BATCH_SIZE: "101" }, "BATCH_SIZE must be an integer between 1 and 100"],
+    [{ MAX_DELETE_PERCENT: "101" }, "MAX_DELETE_PERCENT must be an integer"],
+    [{ LOGMINER_SKIP_PREREQUISITE_CHECK: "yes" }, 'must be "true" or "false"'],
     [{ ORACLE_PASSWORD: undefined }, "ORACLE_PASSWORD"],
     [{ ORACLE_USER: " " }, "ORACLE_USER"],
     [{ ORACLE_CONNECT_STRING: undefined }, "ORACLE_CONNECT_STRING"],

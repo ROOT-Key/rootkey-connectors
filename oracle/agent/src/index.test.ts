@@ -4,6 +4,7 @@ import * as path from "path";
 import { loadConfig, Config } from "./config";
 import { FatalError } from "./errors";
 import { Deps, runCycle, runForever } from "./index";
+import type { LogMinerDb } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { Cell, TableMeta } from "./schema";
 import { StateStore } from "./state";
@@ -23,6 +24,7 @@ function fakeDb(overrides: Partial<SourceDb> = {}): SourceDb & { close: jest.Moc
     async *scan(): AsyncIterable<Cell[]> {
       yield ["100", "1", "Ana"];
     },
+    fetchByRowIds: async () => [],
     close: jest.fn(async () => {}),
     ...overrides,
   } as SourceDb & { close: jest.Mock };
@@ -51,11 +53,13 @@ beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-index-"));
   store = new StateStore(dir);
   cfg = loadConfig({
-    ROOTKEY_API_KEY: "k",
     ORACLE_CONNECT_STRING: "db:1521/ORCLPDB1",
     ORACLE_USER: "u",
     ORACLE_PASSWORD: "p",
-    ORACLE_TABLES: "hr.employees,fin.invoices",
+    ORACLE_TABLES: JSON.stringify([
+      { schema: "HR", table: "EMPLOYEES", apiKey: "rk_hr" },
+      { schema: "FIN", table: "INVOICES", apiKey: "rk_fin" },
+    ]),
     POLL_INTERVAL_SECONDS: "5",
     STATE_DIR: dir,
   });
@@ -73,13 +77,13 @@ describe("runCycle", () => {
     const db = fakeDb();
     expect(await runCycle(cfg, deps(db))).toBe(true);
 
-    expect(post.mock.calls.map(([source]) => [source.database, source.schema, source.table])).toEqual([
-      ["ORCLPDB1", "HR", "EMPLOYEES"],
-      ["ORCLPDB1", "FIN", "INVOICES"],
+    expect(post.mock.calls.map(([key, source]) => [key, source.database, source.schema, source.table])).toEqual([
+      ["rk_hr", "ORCLPDB1", "HR", "EMPLOYEES"],
+      ["rk_fin", "ORCLPDB1", "FIN", "INVOICES"],
     ]);
     expect(db.close).toHaveBeenCalledTimes(1);
     expect(log.log).toHaveBeenCalledWith(
-      "Synced HR.EMPLOYEES (full): scanned=1 sent=1 unchanged=0 dead_lettered=0 watermark=100",
+      "Synced HR.EMPLOYEES (full): scanned=1 sent=1 unchanged=0 deleted=0 dead_lettered=0 watermark=100",
     );
   });
 
@@ -95,7 +99,7 @@ describe("runCycle", () => {
     const databaseName = jest.fn();
     await runCycle({ ...cfg, databaseLabel: "erp-prod" }, deps(fakeDb({ databaseName })));
     expect(databaseName).not.toHaveBeenCalled();
-    expect(post.mock.calls[0][0].database).toBe("erp-prod");
+    expect(post.mock.calls[0][1].database).toBe("erp-prod");
   });
 
   it("reports a failed connection and returns false", async () => {
@@ -118,7 +122,7 @@ describe("runCycle", () => {
       'rootkey.oracle.table_failed: table=HR.EMPLOYEES reason="ORA-00942: table or view does not exist"',
     );
     expect(post).toHaveBeenCalledTimes(1);
-    expect(post.mock.calls[0][0].table).toBe("INVOICES");
+    expect(post.mock.calls[0][1].table).toBe("INVOICES");
     expect(db.close).toHaveBeenCalledTimes(1);
   });
 
@@ -154,6 +158,67 @@ describe("runCycle", () => {
     const state = store.getTable(JSON.stringify(["ORCLPDB1", "HR", "EMPLOYEES"]));
     expect(state.lastFullScanAt).toBeGreaterThanOrEqual(before);
     spy.mockRestore();
+  });
+});
+
+describe("runCycle in logminer mode", () => {
+  function fakeMiner(overrides: Partial<LogMinerDb> = {}): LogMinerDb & { close: jest.Mock } {
+    return {
+      containerName: async () => "CDB$ROOT",
+      prerequisites: async () => ({ logMode: "ARCHIVELOG", supplementalLogMin: "YES" }),
+      currentScn: async () => "1000",
+      minOpenTransactionScn: async () => undefined,
+      logFiles: async () => ({ online: [], archived: [] }),
+      async *mine() {},
+      close: jest.fn(async () => {}),
+      ...overrides,
+    } as LogMinerDb & { close: jest.Mock };
+  }
+  const mining = (db: SourceDb, miner: LogMinerDb | undefined): [Config, Deps] => [
+    { ...cfg, captureMode: "logminer" },
+    { ...deps(db), openMiner: miner && (async () => miner) },
+  ];
+
+  it("snapshots every table through the LogMiner path and closes both connections", async () => {
+    const db = fakeDb();
+    const miner = fakeMiner();
+    expect(await runCycle(...mining(db, miner))).toBe(true);
+    expect(post.mock.calls.map(([key]) => key)).toEqual(["rk_hr", "rk_fin"]);
+    expect(store.getMining("ORCLPDB1")).toMatchObject({ mineFrom: "1000", commitScn: "1000" });
+    expect(log.log).toHaveBeenCalledWith(
+      "Synced HR.EMPLOYEES (full): scanned=1 sent=1 unchanged=0 deleted=0 dead_lettered=0 watermark=100",
+    );
+    expect(db.close).toHaveBeenCalledTimes(1);
+    expect(miner.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails the whole cycle, for every table, when the database is not prepared", async () => {
+    const db = fakeDb();
+    const miner = fakeMiner({
+      prerequisites: async () => ({ logMode: "ARCHIVELOG", supplementalLogMin: "NO" }),
+    });
+    expect(await runCycle(...mining(db, miner))).toBe(false);
+    expect(log.error).toHaveBeenCalledWith(
+      expect.stringContaining("rootkey.oracle.cycle_failed: reason=\"CAPTURE_MODE=logminer cannot be used"),
+    );
+    expect(post).not.toHaveBeenCalled();
+    expect(miner.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a refused connector as fatal", async () => {
+    post.mockRejectedValue(new FatalError("410 table deleted"));
+    expect(await runCycle(...mining(fakeDb(), fakeMiner()))).toBe(false);
+    expect(log.error).toHaveBeenCalledWith('rootkey.connector.fatal: reason="410 table deleted"');
+    expect(store.getMining("ORCLPDB1")).toBeUndefined();
+  });
+
+  it("reports a missing LogMiner connection", async () => {
+    const db = fakeDb();
+    expect(await runCycle(...mining(db, undefined))).toBe(false);
+    expect(log.error).toHaveBeenCalledWith(
+      'rootkey.oracle.cycle_failed: reason="no LogMiner connection configured"',
+    );
+    expect(db.close).toHaveBeenCalledTimes(1);
   });
 });
 

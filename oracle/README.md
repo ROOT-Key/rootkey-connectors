@@ -1,8 +1,8 @@
 # Oracle Database Connector
 
-Protects the rows of selected Oracle Database 19c tables in ROOTKey. A small agent (TypeScript, Node.js 22) runs in your network, reads the tables you list with a read-only database user, and sends every new or changed row to the ROOTKey API as a versioned record, using your Connector API Key.
+Protects the rows of selected Oracle Database 19c tables in ROOTKey. A small agent (TypeScript, Node.js 22) runs in your network, reads the tables you list with a read-only database user, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in Oracle, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored.
 
-> **Status: preview.** The agent is complete and tested, but the ROOTKey endpoint it posts to — `POST /api-v1/connectors/records/` — is a **proposed contract that is not live yet** (see [API contract](#api-contract-proposed)). Until it is, the agent logs `rootkey.connector.fatal` on every poll and delivers nothing. It loses nothing either: no watermark advances until ROOTKey has accepted the rows.
+> **Status: preview.** The agent needs a ROOTKey API that serves `POST /api-v1/connectors/records` as described under [API contract](#api-contract-v2). Against an API without it, the agent logs `rootkey.connector.fatal` on every poll and delivers nothing. It loses nothing either: no position advances until ROOTKey has accepted the rows.
 
 **Why the full row is sent:** ROOTKey's cyber resilience guarantee covers recovery — not just detection. A hash alone can tell you a row was tampered with; it cannot give you the row back. Each record therefore carries the row's column values, and every change becomes a new version of that record.
 
@@ -13,13 +13,54 @@ Unlike the cloud-storage connectors in this repository, there is no Terraform mo
 | Path | Purpose |
 |---|---|
 | [`agent/`](agent/) | The connector (source, tests, `Dockerfile`). |
-| [`sql/create-connector-user.sql`](sql/create-connector-user.sql) | Creates the read-only database user. |
+| [`sql/create-connector-user.sql`](sql/create-connector-user.sql) | Creates the read-only database user. Needed in both capture modes. |
+| [`sql/create-logminer-user.sql`](sql/create-logminer-user.sql) | Prerequisites and grants for `CAPTURE_MODE=logminer`. |
 | [`docker-compose.example.yml`](docker-compose.example.yml) | Hardened example deployment (non-root, read-only filesystem, secrets as files). |
 | [`.env.example`](.env.example) | Configuration template. |
 
-**Nothing is installed in your database.** No triggers, no change tables, no supplemental logging, no LogMiner, no Flashback. The connector user holds `CREATE SESSION` and `READ` on the tables you choose, and nothing else. Uninstalling is `DROP USER`.
+**One connector = one Oracle table = one ROOTKey table.** A connector created in the ROOTKey dashboard delivers into exactly one ROOTKey table, so every Oracle table you protect has a connector, and a Connector API Key, of its own. One agent can serve many tables; it refuses to start if two of them would share a key.
+
+## Capture modes
+
+The agent finds changes in one of two ways. Choose per agent with `CAPTURE_MODE`.
+
+| | `rowscn` (default) | `logminer` |
+|---|---|---|
+| How changes are found | Every poll scans the table for rows whose `ORA_ROWSCN` is above a watermark. | Reads the redo log through LogMiner; re-reads only the rows it names. |
+| Cost of a poll | A full table scan, whatever changed. `ORA_ROWSCN` cannot be indexed. | Proportional to the redo generated since the last poll — by the whole database, not only by the protected tables. Independent of table size. |
+| Deletes | Found by the periodic full scan only, so with a delay of up to `FULL_SCAN_INTERVAL_MINUTES` (default 24 h). | Found from the log, within about two poll intervals. |
+| Changes to your database | None. A user with `CREATE SESSION` and `READ` on the tables. | `ARCHIVELOG` mode, database-wide minimal supplemental logging, and a user allowed to run LogMiner (in a CDB: a common user in the root, which can read the redo of every PDB). |
+| Full table reads | First run, then every `FULL_SCAN_INTERVAL_MINUTES`. | First run only — and again after a gap in the redo log or DDL on the table. |
+| Use it for | Tables up to a few million rows: reference data, configuration, contracts. Databases where nothing may be changed. | Large or busy tables — tens or hundreds of millions of rows — and wherever a delete must be reflected promptly. |
+
+For a 100-million-row table `rowscn` is the wrong mode: every poll would read all of it. Use `logminer`.
+
+### What `logminer` mode costs, honestly
+
+- **The first run reads every row and sends it.** That is bounded by the API, not by Oracle: the agent sends one request of at most 100 records at a time, so at *r* requests per second it delivers 100·*r* rows per second. At 10 requests/s, 100 million rows take about 28 hours. An interrupted snapshot resumes without re-sending what was accepted (it still re-reads the table).
+- **Local state grows with the table**: one entry per protected row. Measured: **152 bytes per row** with 10-digit numeric keys — about **15 GB for 100 million rows** (more with long keys). On the test machine the state took 1 million inserts in 7.6 s and 200,000 lookups in 1.2 s; put `STATE_DIR` on a local SSD, not on network storage.
+- **A change reaches ROOTKey up to two poll intervals after its commit.** A cycle never mines up to "now", only up to the SCN the previous cycle saw (a commit can have an SCN before its redo is on disk).
+- **A transaction left open holds the read position back.** LogMiner returns a transaction when it commits, so mining must restart from the first change of the oldest transaction still open. A session that sits idle inside a transaction for hours makes every cycle re-read hours of redo (nothing is sent twice). Kill such sessions, as you would for undo retention.
+- **LogMiner runs in the database** and uses its CPU and memory while a window is read. Point the agent at a physical standby if the primary must not carry it — not verified by us; see below.
+- **DDL on a protected table** (`TRUNCATE`, `ALTER TABLE … MOVE`, partition maintenance, adding a column) triggers one full read of that table, because the log then no longer says which rows changed.
+
+### What was verified, and what was not
+
+Verified against a real multitenant Oracle database (XE 18c, mining from `CDB$ROOT`, rows read in the PDB): initial snapshot; INSERT, UPDATE (including LOB columns) and DELETE with single and composite keys of type `NUMBER`, `VARCHAR2`, `CHAR` and `DATE`; delete followed by re-insert of the same key; a transaction open across several cycles and then committed; ROLLBACK and ROLLBACK TO SAVEPOINT; an agent failure in the middle of a window; archived logs removed while the agent was down (gap → resync → mining resumes); `TRUNCATE` and `ALTER TABLE … MOVE`; and, in `rowscn` mode, delete detection and the mass-delete safety valve.
+
+**Not verified — test these in your own environment before relying on them:**
+
+- **Oracle 19c itself, RAC, Data Guard standbys, ASM.** The code handles several redo threads and reads the log list from `V$LOG` / `V$ARCHIVED_LOG`, but it has only run against a single-instance XE 18c.
+- **An `UPDATE` that changes a primary-key value.** Oracle XE cannot enable supplemental logging, and without it LogMiner reports such a change as undecodable. The agent then still sends the row under its new key, but the old key is not marked deleted until a full scan. With supplemental logging enabled — a hard requirement outside test databases — the code path that marks the old key deleted applies; it is covered by unit tests only.
+- **Supplemental logging enabled.** For the same reason, every real-database test ran with it *off*, with Oracle's in-memory undo disabled instead (`_in_memory_undo=false`), which is what supplemental logging does implicitly. We observed directly why the prerequisite is not optional: with in-memory undo active, committed transactions were absent from LogMiner's output.
+- Key columns of other types (`TIMESTAMP`, `RAW`, `NVARCHAR2`, …) are **refused** in `logminer` mode rather than guessed at: the key of a deleted row is recovered from the redo log and must be spelled exactly like the key the table scan produced.
+- A LOB changed only through the LOB API (`DBMS_LOB.WRITE` on a locator, with no `UPDATE` of the row) is not picked up from the log; only a full scan sees it.
+
+If any of this matters for a table, run a periodic full scan as a safety net in `logminer` mode too (`FULL_SCAN_INTERVAL_MINUTES`, e.g. `10080` for weekly).
 
 ## How it works
+
+### `rowscn` mode
 
 1. **Find candidates.** Every poll, per table, the agent runs one query: all rows whose `ORA_ROWSCN` is above the table's watermark. `ORA_ROWSCN` is the SCN of the last commit that touched the row.
 2. **Drop false positives.** Each row is rendered to canonical text inside the database and hashed (SHA-256). If the hash equals the one stored for that primary key, the row is skipped.
@@ -30,38 +71,77 @@ Why `ORA_ROWSCN` and not an `UPDATED_AT` column: a timestamp watermark silently 
 
 Why the hash is needed: unless a table was created with `ROWDEPENDENCIES`, Oracle tracks `ORA_ROWSCN` per **block**, so updating one row marks its block neighbours as changed too. The hash makes that harmless — the neighbours are read, compared and skipped.
 
+### `logminer` mode
+
+1. **Snapshot.** On the first run the agent notes the database's current SCN and the start of the oldest open transaction, then reads every table once.
+2. **Mine.** Each cycle adds the redo log files covering the next SCN window to a LogMiner session (`DBMS_LOGMNR.ADD_LOGFILE`; 19c has no continuous mining) and reads the committed changes of the protected tables, using the online catalog as dictionary.
+3. **Re-read, don't decode.** For an INSERT or UPDATE the log is only used to learn *which* row changed (its `ROWID`). The row is then read from the table with the same query a scan uses and goes through the same hash comparison — so a record is identical whichever mode captured it, and a change LogMiner cannot decode is still captured.
+4. **Deletes by key.** A deleted row cannot be read, so its key is recovered from the undo data in the log and a delete is sent for it.
+5. **Advance.** Only when the whole window has been delivered does the position move.
+
+In a multitenant database LogMiner must run in `CDB$ROOT` (19c), so the agent holds two connections: a common user in the root for mining, and the ordinary connector user in the PDB for reading rows.
+
+### Deletes
+
+A delete is sent as its own operation and ROOTKey marks the record deleted (`deletedAt`). The record and its history remain and can be restored; if the same key is inserted again later, it becomes a new live record. The agent remembers which keys it has reported deleted, so a delete is sent once and a re-inserted row is sent again even if its values are identical to the deleted one.
+
+In `rowscn` mode a deleted row leaves nothing to find — there is no row to carry an `ORA_ROWSCN` — so deletes are discovered by the full scan: every row it reads is stamped, and the rows ROOTKey holds that the scan did not stamp are, by elimination, gone. **Deletes are therefore detected every `FULL_SCAN_INTERVAL_MINUTES`; setting it to `0` disables delete detection in `rowscn` mode.** A scan that fails half-way never produces a delete.
+
+**Mass-delete safety valve.** A table that suddenly lost a large share of its rows is far more often an accident — a `TRUNCATE`, a failed load, `ORACLE_TABLES` pointing at the wrong schema — than an intent to delete them, and ROOTKey is the recovery copy for exactly that case. If a full scan finds more than `MAX_DELETE_PERCENT` (default 20) of a table's known rows missing, it sends **no** delete, logs `rootkey.oracle.mass_delete_suspected` and carries on. To confirm the deletions, set `MAX_DELETE_PERCENT=100`; they are sent by the next full scan (in `logminer` mode, set `FULL_SCAN_INTERVAL_MINUTES` to a small value until it has run). Tables with fewer than 100 known rows are exempt. The valve applies to deletions *inferred* by a full scan; individual `DELETE`s read from the redo log in `logminer` mode are facts and are always sent.
+
 ## Reliability model
 
-- **At-least-once, no gaps.** If anything fails — database unreachable, API down, agent killed mid-scan — the watermark stays put and the next poll rescans from it. Rows already delivered are skipped by their hash.
-- **Idempotency.** Every record carries its content `hash`. The API is expected to treat a record whose key and hash equal the latest stored version as a no-op, so the rare replay (a crash between the API's 2xx and the local commit) does not create a phantom version.
-- **Transient failures** (network, 408/425/429/5xx) are retried with exponential backoff, then left for the next poll.
-- **A rejected record does not block the table.** On a 4xx for a batch, the agent splits the batch until it isolates the record the API will not take, delivers the rest, and writes the rejected one to the dead-letter file. It is offered again on the next full scan, so it recovers by itself once the cause is fixed.
-- **A rejected connector stops the cycle.** 401/403/404 mean the key or the endpoint is wrong — every record would fail. Nothing is dead-lettered; the agent logs `rootkey.connector.fatal` and tries again next poll.
-- **Periodic full scan** (default: daily). Re-reads every row and sends only those whose hash differs. This is the safety net for what an SCN watermark cannot know: a database restored to an earlier point in time, a table re-created by an import.
+- **At-least-once, no gaps.** If anything fails — database unreachable, API down, agent killed mid-scan — the position stays put and the next poll starts from it again. Rows already delivered are skipped by their hash.
+- **Idempotency.** Every upsert carries its content `hash`; the API treats one whose key and hash equal the latest live version as a no-op, and a delete of a key that is unknown or already deleted as a no-op. Replaying a batch — after a crash between the API's answer and the local commit — changes nothing. A delete read from the redo log is additionally never applied over a row the agent read *after* that delete.
+- **Transient failures** (network, 408/425/429/5xx — 429 is the organisation's quota) are retried with exponential backoff, then left for the next poll.
+- **A rejected record does not block the table.** On a 400 for a batch, the agent splits the batch until it isolates the record the API will not take, delivers the rest, and writes the rejected one to the dead-letter file. (The API applies a batch in order and stops at the offending record; re-sending the ones before it is harmless.) It is offered again the next time the row is read, so it recovers by itself once the cause is fixed.
+- **A rejected connector stops the cycle.** 401/403/404/410 mean the key is wrong, belongs to a connector of another type, or its ROOTKey table was deleted or paused — every record would fail. Nothing is dead-lettered; the agent logs `rootkey.connector.fatal` and tries again next poll.
+- **Periodic full scan** (`rowscn`: daily by default; `logminer`: off by default). Re-reads every row and sends only those whose hash differs. In `rowscn` mode it is what finds deletes, and the safety net for what an SCN watermark cannot know: a database restored to an earlier point in time, a table re-created by an import.
+- **A gap in the redo log is repaired, not ignored** (`logminer`). If the log files for the next window are gone — the agent was down longer than archived logs are kept, or the database was opened with `RESETLOGS` — the agent logs `rootkey.oracle.logminer_gap`, reads every table again (sending what changed and reconciling what was deleted, subject to the safety valve) and resumes mining from there.
+- **In `logminer` mode one failing table stops the cycle for all of them.** The redo log is a single stream with a single position; skipping a table would mean moving that position past its changes.
 
 ## Limitations — read before deploying
 
-- **Deletes are not propagated.** A row deleted in Oracle keeps its record, and its full version history, in ROOTKey. That is the point of a recovery copy, but it also means ROOTKey is not a mirror of the table.
-- **Intermediate versions can be skipped.** If a row changes three times between two polls, ROOTKey receives the last state only. Lower `POLL_INTERVAL_SECONDS` if you need finer granularity.
-- **Every poll is a full table scan.** `ORA_ROWSCN` cannot be indexed. This is fine for the tables this connector is meant for — reference data, configuration, ledgers, contracts, up to a few million rows — and wrong for a billion-row fact table. Size `POLL_INTERVAL_SECONDS` to the scan time, and prefer a standby/read replica (Active Data Guard) as the source if you have one.
+- **Intermediate versions can be skipped.** If a row changes three times between two polls, ROOTKey receives the last state only — in both modes, since `logminer` mode re-reads the current row. A row inserted and deleted between two polls is never sent. Lower `POLL_INTERVAL_SECONDS` if you need finer granularity.
+- **`rowscn` mode scans the table on every poll**, and sees deletes only at full-scan cadence. See [Capture modes](#capture-modes).
 - **Tables only.** Views, external tables and tables without a usable key are not supported. A table needs a `PRIMARY KEY`, or `keyColumns` configured.
-- **Unsupported column types are skipped**, with a `rootkey.oracle.column_skipped` warning: `LONG`, `LONG RAW`, `BFILE`, `XMLTYPE`, object types, collections, `SDO_GEOMETRY`. The rest of the row is still protected.
-- **Records are limited to 1 MB.** A row whose serialised form is larger (typically a big LOB) is dead-lettered, not truncated.
+- **Some columns are not sent** — see [Columns that are skipped](#columns-that-are-skipped).
+- **Limits of a record** (enforced by the API; the agent applies them itself so that such a row costs no request). A row beyond them is dead-lettered, never truncated:
+  - at most **100 columns** — a table with more is refused when the agent plans its query; list the ones to leave out in `excludeColumns`;
+  - at most **65,536 bytes in any single value** — a `CLOB` above 64 KB, or a `BLOB` above about 48 KB (it is sent as Base64);
+  - at most **1 MB** for the whole record.
+- **At most 100 records per request** (`BATCH_SIZE`).
 - **A schema change re-versions the table.** Adding or dropping a column changes every row's hash, so every row is sent once more as a new version.
 - **Native Network Encryption needs Thick mode.** The driver's default Thin mode supports TLS (`tcps://`) but not `SQLNET.ENCRYPTION_SERVER=REQUIRED`. For such databases, add Oracle Instant Client to the image and set `ORACLE_CLIENT_LIB_DIR`.
 - **One agent per state directory.** Two agents sharing a state volume would both send every change.
+- **Do not change the key of a table once it is protected.** ROOTKey identifies a record by the key string the agent sends; changing `keyColumns` would make every row a new record.
+
+### Columns that are skipped
+
+The agent sends a column only if it can render its value as text in a form that is the same on every machine — the record's hash is computed over that text. Three kinds of column are left out; in every case **the rest of the row is still protected**.
+
+| Column | Why it is not sent | What you see |
+|---|---|---|
+| `LONG`, `LONG RAW` | Oracle does not allow these types in SQL expressions, so they cannot be converted inside the query. | `rootkey.oracle.column_skipped`, on full scans |
+| `BFILE` | The value is a pointer to a file on the database server's disk; the content is not in the database. | same |
+| `XMLTYPE`, object types, collections (`VARRAY`, nested tables), `SDO_GEOMETRY`, `JSON` | No single canonical text form: the same value can be serialised in several ways, and a hash over it would report changes that did not happen. | same |
+| Any column listed in `excludeColumns` | You asked for it. It is left out of the query itself. | nothing |
+| A column whose name starts with `__` or contains `constructor` | The agent sends it, but the ROOTKey API drops it on arrival (reserved names). | `rootkey.oracle.column_dropped_by_api`, on full scans |
+
+The connector has no workaround for the first three: if the content of such a column must be protected, it has to exist in a supported type (for XML or JSON documents, a `CLOB`). To silence a warning you have reviewed, add the column to `excludeColumns`.
 
 ## Prerequisites
 
-- Oracle Database **19c** (single instance, RAC, or a PDB of a multitenant database). The connector only uses features available since 12.1.0.2.
+- Oracle Database **19c** (single instance, RAC, or a PDB of a multitenant database). `rowscn` mode only uses features available since 12.1.0.2.
+- For `logminer` mode: `ARCHIVELOG` mode and minimal supplemental logging — both checked at startup, with a precise error if missing — and archived logs kept on disk for longer than the agent may be stopped.
 - Network access from the agent to the database listener and, outbound over HTTPS, to the ROOTKey API.
 - Docker, or Node.js 22.13+ to run the agent directly.
-- A connector created in the ROOTKey dashboard, and its **Connector API Key**.
+- One connector per table, created in the ROOTKey dashboard, and its **Connector API Key**.
 
 ## Setup
 
-1. **Create the database user.** Edit the password and table list in [`sql/create-connector-user.sql`](sql/create-connector-user.sql) and run it as a DBA, connected to the PDB that holds the tables.
-2. **Create the connector** in the ROOTKey dashboard and copy its Connector API Key.
+1. **Create the database user.** Edit the password and table list in [`sql/create-connector-user.sql`](sql/create-connector-user.sql) and run it as a DBA, connected to the PDB that holds the tables. For `logminer` mode, also work through [`sql/create-logminer-user.sql`](sql/create-logminer-user.sql) with your DBA.
+2. **Create one connector per table** in the ROOTKey dashboard and copy each Connector API Key.
 3. **Configure and start the agent:**
 
 ```bash
@@ -72,8 +152,10 @@ cp .env.example .env
 mkdir -p secrets && chmod 700 secrets
 ```
 
+One key file per table, named as in `ORACLE_TABLES` and `docker-compose.example.yml`:
+
 ```bash
-printf '%s' 'rk_conn_xxxxxxxxxxxxxxxxxxxx' > secrets/rootkey_api_key
+printf '%s' 'rk_conn_xxxxxxxxxxxxxxxxxxxx' > secrets/key_hr_employees
 ```
 
 ```bash
@@ -94,48 +176,55 @@ docker compose -f docker-compose.example.yml up -d --build
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `ROOTKEY_API_KEY` / `ROOTKEY_API_KEY_FILE` | yes | — | Connector API Key, or the path of a file containing it. |
 | `ORACLE_CONNECT_STRING` | yes | — | Easy Connect string, e.g. `db.example.com:1521/ORCLPDB1` or `tcps://db.example.com:2484/ORCLPDB1`. |
 | `ORACLE_USER` | yes | — | The connector's database user. |
 | `ORACLE_PASSWORD` / `ORACLE_PASSWORD_FILE` | yes | — | Its password, or the path of a file containing it. |
-| `ORACLE_TABLES` | yes | — | Tables to protect — see below. |
+| `ORACLE_TABLES` | yes | — | Tables to protect, each with its Connector API Key — see below. |
+| `ROOTKEY_API_KEY` / `ROOTKEY_API_KEY_FILE` | no | — | Key for a table that names none of its own. Only usable when that leaves no two tables with the same key — in practice, with a single table. |
+| `CAPTURE_MODE` | no | `rowscn` | `rowscn` or `logminer` — see [Capture modes](#capture-modes). |
+| `ORACLE_LOGMINER_CONNECT_STRING`, `ORACLE_LOGMINER_USER`, `ORACLE_LOGMINER_PASSWORD` / `_FILE` | no | the main connection | Connection used to run LogMiner. In a multitenant database: a service of `CDB$ROOT` and a common user. |
 | `ROOTKEY_API_URL` | no | `https://api.rootkey.ai` | ROOTKey API base URL. Must use `https://`. |
-| `ROOTKEY_RECORDS_PATH` | no | `/api-v1/connectors/records/` | Path of the records endpoint. |
-| `ORACLE_DATABASE_LABEL` | no | PDB / database name | Name of this database as ROOTKey sees it. Set it if two databases share a name. Do not change it afterwards: it is part of every record's identity. |
+| `ROOTKEY_RECORDS_PATH` | no | `/api-v1/connectors/records` | Path of the records endpoint. |
+| `ORACLE_DATABASE_LABEL` | no | PDB / database name | Name of this database as ROOTKey sees it. Set it if two databases share a name. Do not change it afterwards: the local state is filed under it. |
 | `POLL_INTERVAL_SECONDS` | no | `60` | Pause between the end of one cycle and the start of the next (5–86400). |
-| `FULL_SCAN_INTERVAL_MINUTES` | no | `1440` | How often to run the full-scan safety net. `0` disables it. |
-| `BATCH_SIZE` | no | `100` | Maximum records per request (1–1000). Requests are also capped at 4 MiB. |
+| `FULL_SCAN_INTERVAL_MINUTES` | no | `1440` (`rowscn`), `0` (`logminer`) | How often to read every row again. In `rowscn` mode this is also how often deletes are detected; `0` disables both. |
+| `MAX_DELETE_PERCENT` | no | `20` | A full scan that finds more than this share of a table missing sends no delete (see [Deletes](#deletes)). `100` disables the check. |
+| `BATCH_SIZE` | no | `100` | Maximum records per request (1–100). Requests are also capped at 4 MiB. |
 | `MAX_RECORD_BYTES` | no | `1048576` | Rows larger than this are dead-lettered. Cannot exceed 1 MB. |
-| `STATE_DIR` | no | `/var/lib/rootkey-oracle` | Where watermarks, hashes and the dead-letter file are kept. Must be persistent. |
+| `STATE_DIR` | no | `/var/lib/rootkey-oracle` | Where positions, hashes and the dead-letter file are kept. Must be persistent. About 150 bytes per protected row. |
 | `ORACLE_CONFIG_DIR` | no | — | Directory with `tnsnames.ora` / `sqlnet.ora`. |
 | `ORACLE_WALLET_DIR`, `ORACLE_WALLET_PASSWORD` / `_FILE` | no | — | Directory with `ewallet.pem`, for TLS with a wallet. |
 | `ORACLE_CLIENT_LIB_DIR` | no | — | Oracle Instant Client directory. Setting it switches the driver to Thick mode. |
+| `LOGMINER_SKIP_PREREQUISITE_CHECK` | no | `false` | **Test databases only.** Starts `logminer` mode although `ARCHIVELOG` or supplemental logging is missing. Without supplemental logging LogMiner can silently omit transactions; never set this in production. |
 
-`ORACLE_TABLES` takes either a comma-separated list, whose names are upper-cased as Oracle does for unquoted identifiers:
-
-```
-ORACLE_TABLES=HR.EMPLOYEES,FIN.INVOICES
-```
-
-or JSON, whose names are used exactly as written, with two optional settings per table:
+`ORACLE_TABLES` is JSON: one entry per table, names used exactly as written.
 
 ```json
 [
-  { "schema": "HR",  "table": "EMPLOYEES", "excludeColumns": ["PASSWORD_HASH"] },
-  { "schema": "FIN", "table": "LEDGER",    "keyColumns": ["BOOK", "ENTRY_NO"] }
+  { "schema": "HR",  "table": "EMPLOYEES", "apiKeyFile": "/run/secrets/key_hr_employees", "excludeColumns": ["PASSWORD_HASH"] },
+  { "schema": "FIN", "table": "LEDGER",    "apiKeyFile": "/run/secrets/key_fin_ledger",   "keyColumns": ["BOOK", "ENTRY_NO"] }
 ]
 ```
 
+- `apiKeyFile` — path of a file holding the Connector API Key of this table's connector. `apiKey` takes the key inline instead; prefer the file. The agent refuses to start when a table has no key or two tables have the same one, and never logs a key.
 - `excludeColumns` — columns that must never leave the database. They are left out of the query itself, not filtered afterwards.
 - `keyColumns` — the columns that uniquely identify a row, for tables with no `PRIMARY KEY` constraint.
 
-## API contract (proposed)
+For a single table there is a short form, whose names are upper-cased as Oracle does for unquoted identifiers, with the key in `ROOTKEY_API_KEY` or `ROOTKEY_API_KEY_FILE`:
+
+```
+ORACLE_TABLES=HR.EMPLOYEES
+```
+
+**Upgrading from the first preview:** the state file is upgraded in place on first start. `ROOTKEY_API_KEY` with several tables is no longer accepted — give each table its key. Deletes that happened before the upgrade are reported by the first full scan after it.
+
+## API contract (v2)
 
 One request per batch; a batch always belongs to a single source table.
 
 ```
-POST {ROOTKEY_API_URL}/api-v1/connectors/records/
-x-api-key: {ROOTKEY_API_KEY}
+POST {ROOTKEY_API_URL}/api-v1/connectors/records
+x-api-key: {Connector API Key of the table}
 Content-Type: application/json
 ```
 
@@ -150,31 +239,34 @@ Content-Type: application/json
   },
   "records": [
     {
+      "operation": "upsert",
       "key": "1042",
       "hash": "sha256:6f4653966816e49b446a32138f9264481eb537f210b445943c6a58ca14d92dc5",
       "scn": "1763786",
       "data": { "EMPLOYEE_ID": 1042, "NAME": "Ana Silva", "SALARY": 1234.5, "HIRED": "2020-02-29T00:00:00" }
-    }
+    },
+    { "operation": "delete", "key": "977", "scn": "1763801" }
   ]
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `source` | Where the records come from. (`database`, `schema`, `table`, `key`) identifies a record; a later post with the same identity is a new version of it. |
-| `key` | The primary-key value. A single-column key is its plain value (`"1042"`); a composite key is a JSON array in key-column order (`"[\"A-1\",2]"`). |
-| `hash` | SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. Doubles as the idempotency key. |
-| `scn` | `ORA_ROWSCN` of the row when it was read — an upper bound on the SCN of the commit that produced this version. A string: SCNs can exceed 2^53. |
-| `data` | The row. |
+| `source` | Where the records come from. The ROOTKey table is determined by the API key, not by this. |
+| `operation` | `upsert` — store this row as a new record, or as a new version of the record with this key. `delete` — mark the record with this key deleted (`deletedAt`); its history stays and it can be restored. |
+| `key` | The primary-key value. A single-column key is its plain value (`"1042"`); a composite key is a JSON array in key-column order (`"[\"A-1\",2]"`). ROOTKey versions a record by this string. |
+| `hash` | Upserts only. SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. Doubles as the idempotency key. |
+| `scn` | Upsert: `ORA_ROWSCN` of the row when it was read — an upper bound on the SCN of the commit that produced this version. Delete: the commit SCN of the delete (`logminer`), or the watermark of the full scan that found the row gone (`rowscn`). A string: SCNs can exceed 2^53. |
+| `data` | Upserts only. The row. |
 
-What the agent expects back:
+A batch holds at most 100 records and is applied in array order. What the agent expects back:
 
 | Response | Agent behaviour |
 |---|---|
-| any `2xx` | The whole batch is stored. A record whose key and hash equal the latest version must be accepted as a no-op. |
-| `401`, `403`, `404` | The connector is misconfigured. Stop the cycle, retry next poll. |
-| `408`, `425`, `429`, `5xx` | Retry with backoff. |
-| any other `4xx` | At least one record is unacceptable. The batch is split and re-posted until the record is isolated. |
+| `200` (any `2xx`) | The whole batch was applied. The body lists one result per record, in order — `{"results":[{"key":"1042","status":"created"}]}`, with status `created`, `versioned`, `unchanged`, `deleted` or `not_found` — which the agent does not need: an upsert whose key and hash equal the latest live version is a no-op (`unchanged`), and so is a delete of an unknown or already deleted key (`not_found`). |
+| `401`, `403`, `404`, `410` | The connector is refused: wrong key, a key of a connector that is not an Oracle connector (403), wrong endpoint, or its ROOTKey table deleted or paused (410). Stop the cycle, retry next poll. Never dead-lettered. |
+| `408`, `425`, `429`, `5xx` | Retry with backoff. `429` means the organisation's quota is exceeded. |
+| `400` (`errorCode: invalid_connector_request`), any other `4xx` | A record is unacceptable. The records before it in the batch have already been applied. The batch is split and re-posted until the record is isolated, which is then dead-lettered. |
 
 ### How column values are encoded
 
@@ -196,10 +288,11 @@ Values are converted to text **inside the database** with fixed formats, so the 
 
 ## Secrets and local state
 
-- **Secrets** are read from files (`*_FILE`) or environment variables, held in memory, and never logged or written to disk by the agent. Error messages include the API's response body (truncated), never the API key.
-- **`state.db`** (SQLite, in `STATE_DIR`) holds, per protected row, its **primary-key value** and the SHA-256 of its content — not the row's other column values. Treat it as you would a list of your primary keys.
-- **`dead-letter.jsonl`** holds, per rejected row, the table, key, hash, SCN and the reason. No column values.
-- Both are created with owner-only permissions. Losing them is safe but not free: the next start re-reads every table and re-sends every row, which the API's idempotency turns into no-ops.
+- **Secrets** are read from files (`*_FILE`, `apiKeyFile`) or environment variables, held in memory, and never logged or written to disk by the agent. Error messages include the API's response body (truncated), never an API key.
+- There is one Connector API Key per table. A key only ever travels in the `x-api-key` header of requests for its own table.
+- **`state.db`** (SQLite, in `STATE_DIR`) holds, per protected row, its **primary-key value**, the SHA-256 of its content, the SCN it was read at and whether it was reported deleted — not the row's other column values. Treat it as you would a list of your primary keys. Size: about 150 bytes per row.
+- **`dead-letter.jsonl`** holds, per rejected record, the table, key, operation, hash, SCN and the reason. No column values.
+- Both are created with owner-only permissions. Losing them is safe but not free: the next start re-reads every table and re-sends every row, which the API's idempotency turns into no-ops. One thing is lost with them: rows deleted in Oracle whose delete had not been sent yet stay live in ROOTKey, because the agent no longer knows it ever sent them.
 
 ## Observability
 
@@ -207,16 +300,21 @@ The agent logs to stdout/stderr. **Stable log markers** (use these for alerting)
 
 | Marker | Meaning | Suggested alert |
 |---|---|---|
-| `rootkey.connector.fatal` | The API rejected the connector (401/403/404), or the agent could not start. Nothing is being delivered. | Any occurrence → page. |
-| `rootkey.oracle.cycle_failed` | The agent could not connect to the database. | More than a few in a row. |
-| `rootkey.oracle.table_failed` | One table could not be synced (dropped, grant revoked, no key, API unavailable). Other tables continue. | Any occurrence. |
-| `rootkey.record.dead_letter` | A row was rejected for good or is larger than 1 MB. Details are in `dead-letter.jsonl`. | Any occurrence. |
+| `rootkey.connector.fatal` | The API refused the connector (401/403/404/410), or the agent could not start. Nothing is being delivered for that table. | Any occurrence → page. |
+| `rootkey.oracle.cycle_failed` | The agent could not connect to the database, or — in `logminer` mode — the cycle failed for any reason (the reason is in the line). | More than a few in a row. |
+| `rootkey.oracle.table_failed` | `rowscn` mode: one table could not be synced (dropped, grant revoked, no key, more than 100 columns, API unavailable). Other tables continue. | Any occurrence. |
+| `rootkey.record.dead_letter` | A record was rejected for good or is beyond the size limits. Details are in `dead-letter.jsonl`. | Any occurrence. |
+| `rootkey.oracle.mass_delete_suspected` | A full scan found more than `MAX_DELETE_PERCENT` of a table missing. **No delete was sent.** | Any occurrence → a person decides. |
+| `rootkey.oracle.logminer_gap` | The redo log no longer covers the position to resume from. The tables are being read again in full. | Any occurrence — check archived-log retention. |
+| `rootkey.oracle.logminer_resync` | DDL, or a change the log could not describe, on one table. That table is being read again in full. | Review if frequent. |
+| `rootkey.oracle.logminer_prerequisites_unchecked` | `LOGMINER_SKIP_PREREQUISITE_CHECK` is set and the database does not meet the prerequisites. | Must never appear in production. |
 | `rootkey.oracle.column_skipped` | A column has an unsupported type and is not protected. Logged on full scans. | Review once. |
+| `rootkey.oracle.column_dropped_by_api` | A column's name is reserved by the API, which drops it. Logged on full scans. | Review once. |
 
 A successful sync that delivered something logs one line:
 
 ```
-Synced HR.EMPLOYEES (incremental): scanned=2 sent=1 unchanged=1 dead_lettered=0 watermark=1763883
+Synced HR.EMPLOYEES (incremental): scanned=2 sent=1 unchanged=1 deleted=0 dead_lettered=0 watermark=1763883
 ```
 
 In the database, the agent's sessions are identifiable by `MODULE = 'rootkey-oracle-connector'` in `V$SESSION`.
@@ -230,7 +328,7 @@ UPDATE hr.employees SET salary = salary + 1 WHERE employee_id = 1042;
 COMMIT;
 ```
 
-Within one poll interval the agent logs a `Synced HR.EMPLOYEES … sent=1` line and a new version of record `1042` appears in ROOTKey.
+Within one poll interval (`logminer` mode: two) the agent logs a `Synced HR.EMPLOYEES … sent=1` line and a new version of record `1042` appears in ROOTKey. Delete a row and commit: in `logminer` mode the record is marked deleted within two poll intervals, in `rowscn` mode after the next full scan.
 
 If nothing arrives:
 
@@ -238,6 +336,9 @@ If nothing arrives:
 2. **`table not found or not readable`** — the `READ` grant is missing, or the name's case does not match (use the JSON form of `ORACLE_TABLES` for case-sensitive names).
 3. **`NJS-116` / "password verifier type … is not supported"** — the user has only a 10G password verifier. Reset the password with a current `SQLNET.ALLOWED_LOGON_VERSION_SERVER`.
 4. **`ORA-01555` during a scan** — the scan runs longer than the undo retention allows. Poll a standby, or raise `UNDO_RETENTION`.
+5. **`CAPTURE_MODE=logminer cannot be used: …`** — the database is not in `ARCHIVELOG` mode or minimal supplemental logging is off. See [`sql/create-logminer-user.sql`](sql/create-logminer-user.sql).
+6. **`ORA-01031` / `ORA-00942` in `logminer` mode** — a grant of `create-logminer-user.sql` is missing, or (multitenant) `ORACLE_LOGMINER_CONNECT_STRING` points at the PDB instead of the root.
+7. **`HR.T has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
 
 ## Development
 
@@ -245,7 +346,7 @@ If nothing arrives:
 cd agent && npm ci && npm run typecheck && npm test
 ```
 
-The unit tests replace the database with an in-memory stand-in. `agent/src/oracle.ts`, the thin wrapper around the `node-oracledb` driver, is excluded from coverage on purpose: it was verified against a real Oracle database rather than against mocks of the driver.
+The unit tests replace the database and the redo log with in-memory stand-ins. `agent/src/oracle.ts` and `agent/src/logminer.ts`, the thin wrappers around the `node-oracledb` driver, are excluded from coverage on purpose: they were verified against a real Oracle database rather than against mocks of the driver — see [What was verified, and what was not](#what-was-verified-and-what-was-not).
 
 ## License
 

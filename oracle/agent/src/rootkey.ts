@@ -1,9 +1,8 @@
 import { FatalError, PermanentError } from "./errors";
-import type { SourceRecord } from "./schema";
+import type { WireRecord } from "./schema";
 
 export interface UploadConfig {
   apiUrl: string;
-  apiKey: string;
   recordsPath: string;
   timeoutMs?: number;
 }
@@ -18,7 +17,12 @@ export interface RecordSource {
   keyColumns: string[];
 }
 
-export type PostRecords = (source: RecordSource, records: SourceRecord[]) => Promise<void>;
+// `apiKey` is the Connector API Key of the source table's own connector.
+export type PostRecords = (
+  apiKey: string,
+  source: RecordSource,
+  records: WireRecord[],
+) => Promise<void>;
 
 /**
  * POST one batch of records to the ROOTKey connector records endpoint.
@@ -28,24 +32,31 @@ export type PostRecords = (source: RecordSource, records: SourceRecord[]) => Pro
  *   Content-Type: application/json
  *
  *   { "source": { type, database, schema, table, keyColumns },
- *     "records": [ { key, hash, scn, data }, … ] }
+ *     "records": [ { operation: "upsert", key, hash, scn, data },
+ *                  { operation: "delete", key, scn }, … ] }
+ *
+ * The API applies the records in array order and every operation is
+ * idempotent, so a batch can be re-sent — whole or in part — safely.
  *
  * Resolves on any 2xx. Otherwise throws, and the error type tells the caller
  * what to do:
- *   - FatalError      401/403/404 — the connector is misconfigured; stop.
- *   - PermanentError  other 4xx   — this payload will never be accepted.
+ *   - FatalError      401/403/404/410 — the connector itself is refused (bad
+ *                     key, wrong connector type, wrong endpoint, its ROOTKey
+ *                     table deleted or paused); stop.
+ *   - PermanentError  other 4xx — this payload will never be accepted.
  *   - Error           408/425/429/5xx or network failure — retry later.
  */
 export async function postRecords(
   config: UploadConfig,
+  apiKey: string,
   source: RecordSource,
-  records: SourceRecord[],
+  records: WireRecord[],
 ): Promise<void> {
   const url = `${config.apiUrl}${config.recordsPath}`;
   const res = await fetch(url, {
     method: "POST",
     headers: {
-      "x-api-key": config.apiKey,
+      "x-api-key": apiKey,
       "Content-Type": "application/json",
       "User-Agent": "rootkey-oracle-connector",
     },
@@ -61,7 +72,7 @@ export async function postRecords(
 
   const body = (await res.text()).slice(0, 500);
   const what = `${res.status} from ${config.recordsPath}: ${body}`;
-  if (res.status === 401 || res.status === 403 || res.status === 404) {
+  if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
     throw new FatalError(`ROOTKey API rejected the connector with ${what}`);
   }
   if (res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500) {

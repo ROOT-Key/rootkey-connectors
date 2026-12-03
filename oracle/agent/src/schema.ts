@@ -19,17 +19,45 @@ type Kind = "number" | "text" | "binary";
 interface PlannedColumn {
   name: string;
   kind: Kind;
+  // DATA_TYPE as the dictionary reports it, e.g. "NUMBER", "TIMESTAMP(6)".
+  dataType: string;
 }
+
+// Limits the ROOTKey API applies to one record. A row beyond them can never be
+// accepted, so the agent refuses it itself instead of spending a request (and
+// a bisection of the batch) to be told so.
+export const MAX_COLUMNS = 100;
+export const MAX_STRING_BYTES = 65_536;
 
 export interface ScanPlan {
   schema: string;
   table: string;
+  // Rows above an SCN watermark (bind :scn).
   sql: string;
+  // The same SELECT without a WHERE clause; rowIdSql() restricts it to rows.
+  selectSql: string;
   // Same order as the SELECT list, after the leading ORA_ROWSCN column.
   columns: PlannedColumn[];
   keyColumns: string[];
   // Columns left out because their type cannot be represented (see README).
   skipped: ColumnMeta[];
+  // Selected columns whose name the ROOTKey API drops on arrival.
+  dropped: string[];
+}
+
+// The planned SELECT restricted to `count` rows by ROWID (binds :r0 … :rN).
+// Access by ROWID is the cheapest read Oracle has — no index, no scan — which
+// is what lets logminer mode re-read changed rows at a cost independent of the
+// table's size.
+export function rowIdSql(plan: ScanPlan, count: number): string {
+  const binds = Array.from({ length: count }, (_, i) => `CHARTOROWID(:r${i})`).join(", ");
+  return `${plan.selectSql} WHERE t.ROWID IN (${binds})`;
+}
+
+// The API strips these from a record: keys reserved for its own metadata, and
+// a guard against prototype pollution.
+function isDroppedByApi(column: string): boolean {
+  return column.startsWith("__") || column.includes("constructor");
 }
 
 // A value as it arrives from the driver. Everything except BLOB is converted to
@@ -37,12 +65,24 @@ export interface ScanPlan {
 // locale-dependent formatting can leak into the record.
 export type Cell = string | Buffer | null;
 
+// A row to store: a new record, or a new version of the record with this key.
 export interface SourceRecord {
+  operation: "upsert";
   key: string;
   hash: string;
   scn: string;
   data: Record<string, string | number | null>;
 }
+
+// A row that no longer exists in Oracle. ROOTKey marks the record deleted
+// (`deletedAt`); the record and its version history stay and can be restored.
+export interface DeleteRecord {
+  operation: "delete";
+  key: string;
+  scn: string;
+}
+
+export type WireRecord = SourceRecord | DeleteRecord;
 
 function quote(identifier: string): string {
   return `"${identifier}"`;
@@ -140,8 +180,15 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
       skipped.push(col);
       continue;
     }
-    columns.push({ name: col.name, kind: expr.kind });
+    columns.push({ name: col.name, kind: expr.kind, dataType: col.dataType.toUpperCase() });
     expressions.push(expr.sql);
+  }
+
+  if (columns.length > MAX_COLUMNS) {
+    throw new Error(
+      `${fullName}: ${columns.length} columns, but a ROOTKey record holds at most ${MAX_COLUMNS}. ` +
+        `List the columns to leave out in excludeColumns.`,
+    );
   }
 
   for (const name of keyColumns) {
@@ -155,12 +202,20 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
 
   // ORA_ROWSCN is fetched as text: with the 8-byte SCN format (COMPATIBLE >=
   // 12.2) it can exceed the range a JavaScript number represents exactly.
-  const sql =
+  const selectSql =
     `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")} ` +
-    `FROM ${quote(table.schema)}.${quote(table.table)} t ` +
-    `WHERE t.ORA_ROWSCN > TO_NUMBER(:scn)`;
+    `FROM ${quote(table.schema)}.${quote(table.table)} t`;
 
-  return { schema: table.schema, table: table.table, sql, columns, keyColumns, skipped };
+  return {
+    schema: table.schema,
+    table: table.table,
+    sql: `${selectSql} WHERE t.ORA_ROWSCN > TO_NUMBER(:scn)`,
+    selectSql,
+    columns,
+    keyColumns,
+    skipped,
+    dropped: columns.map((c) => c.name).filter(isDroppedByApi),
+  };
 }
 
 // TO_CHAR(…, 'TM9') omits the leading zero of fractions: 0.5 arrives as ".5".
@@ -198,21 +253,42 @@ export function hashData(data: Record<string, string | number | null>): string {
   return `sha256:${crypto.createHash("sha256").update(canonical, "utf-8").digest("hex")}`;
 }
 
+// A single-column key is sent as its plain value ("1042"); a composite key — or
+// one containing NULL — as a JSON array, which is unambiguous where a joined
+// string ("A-1" + "2" vs "A" + "1-2") would not be. ROOTKey versions a record
+// by the hash of this string, so its form is part of the contract.
+function encodeKey(values: Array<string | number | null>): string {
+  return values.length === 1 && values[0] !== null ? String(values[0]) : JSON.stringify(values);
+}
+
 // `row` is one fetched row: ORA_ROWSCN first, then plan.columns in order.
 export function toRecord(plan: ScanPlan, row: Cell[]): SourceRecord {
   const data: Record<string, string | number | null> = {};
   plan.columns.forEach((col, i) => {
     data[col.name] = convert(row[i + 1], col.kind);
   });
+  const key = encodeKey(plan.keyColumns.map((name) => data[name]));
+  return { operation: "upsert", key, hash: hashData(data), scn: String(row[0]), data };
+}
 
-  // A single-column key is sent as its plain value ("1042"); a composite key —
-  // or one containing NULL — as a JSON array, which is unambiguous where a
-  // joined string ("A-1" + "2" vs "A" + "1-2") would not be.
-  const keyValues = plan.keyColumns.map((name) => data[name]);
-  const key =
-    keyValues.length === 1 && keyValues[0] !== null
-      ? String(keyValues[0])
-      : JSON.stringify(keyValues);
+// The key of a row from the canonical text of its key columns alone, in
+// plan.keyColumns order — used when the row itself is gone and only its key
+// was recovered from the redo log. Produces exactly what toRecord() does.
+export function keyFromText(plan: ScanPlan, values: Array<string | null>): string {
+  return encodeKey(
+    plan.keyColumns.map((name, i) => {
+      const col = plan.columns.find((c) => c.name === name)!;
+      return convert(values[i], col.kind);
+    }),
+  );
+}
 
-  return { key, hash: hashData(data), scn: String(row[0]), data };
+// The first value of a record the API would refuse for its size, if any.
+export function oversizedValue(record: SourceRecord): string | undefined {
+  for (const [name, value] of Object.entries(record.data)) {
+    if (typeof value === "string" && Buffer.byteLength(value, "utf-8") > MAX_STRING_BYTES) {
+      return name;
+    }
+  }
+  return undefined;
 }

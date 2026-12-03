@@ -3,21 +3,40 @@ import { PermanentError } from "./errors";
 import type { SourceDb } from "./oracle";
 import { retryWithBackoff, RetryOptions } from "./retry";
 import type { PostRecords, RecordSource } from "./rootkey";
-import { buildScanPlan, SourceRecord, toRecord } from "./schema";
-import type { StateStore } from "./state";
+import {
+  buildScanPlan,
+  DeleteRecord,
+  MAX_STRING_BYTES,
+  oversizedValue,
+  ScanPlan,
+  SourceRecord,
+  toRecord,
+  WireRecord,
+} from "./schema";
+import type { StateStore, TableState } from "./state";
 
 // Stable log markers for alerting. See README → "Observability".
 export const EVENT_DEAD_LETTER = "rootkey.record.dead_letter";
 export const EVENT_COLUMN_SKIPPED = "rootkey.oracle.column_skipped";
+export const EVENT_COLUMN_DROPPED = "rootkey.oracle.column_dropped_by_api";
+export const EVENT_MASS_DELETE = "rootkey.oracle.mass_delete_suspected";
 
 // Upper bound on one request body, on top of the record count. The count alone
 // would let a batch of 100 near-1 MB rows become a 100 MB request.
 const MAX_BATCH_BYTES = 4 * 1024 * 1024;
 
+// Below this many known rows a percentage says nothing: deleting 2 rows of 5
+// is ordinary, deleting 40% of a million is not.
+const MASS_DELETE_MIN_ROWS = 100;
+
+// How many "seen" stamps are written per local transaction during a full scan.
+const SEEN_BATCH = 500;
+
 export interface SyncOptions {
   database: string;
   batchSize: number;
   maxRecordBytes: number;
+  maxDeletePercent: number;
   fullScanIntervalMs: number;
   now: () => number;
   retry?: RetryOptions;
@@ -29,6 +48,7 @@ export interface SyncStats {
   scanned: number;
   sent: number;
   unchanged: number;
+  deleted: number;
   deadLettered: number;
   watermark: string;
 }
@@ -45,8 +65,291 @@ export function sourceId(database: string, table: TableConfig): string {
   return JSON.stringify([database, table.schema, table.table]);
 }
 
+export function fullScanDue(state: TableState, opts: SyncOptions): boolean {
+  return (
+    opts.fullScanIntervalMs > 0 &&
+    opts.now() - (state.lastFullScanAt ?? 0) >= opts.fullScanIntervalMs
+  );
+}
+
 /**
- * Bring ROOTKey up to date with one Oracle table.
+ * Everything needed to deliver one table's changes during one cycle: its scan
+ * plan, its identity in the local state, and the two ways a change leaves the
+ * agent — offer() for a row that exists, sendDeletes() for keys that are gone.
+ * Both capture modes go through it, so they dedupe, batch, bisect and
+ * dead-letter identically.
+ */
+export interface TableSession {
+  readonly table: TableConfig;
+  readonly name: string;
+  readonly id: string;
+  readonly plan: ScanPlan;
+  readonly stats: SyncStats;
+  // Queue a row for delivery unless ROOTKey already holds exactly this version.
+  // `generation`, during a full scan, stamps the row as seen by that scan.
+  offer(record: SourceRecord, generation?: number): Promise<void>;
+  // Deliver everything queued by offer().
+  flush(): Promise<void>;
+  // Mark these keys deleted in ROOTKey, each as of the SCN its row disappeared.
+  // Keys ROOTKey holds no live record for are left out.
+  //
+  // With `historic`, a delete is also left out when the live record was read
+  // at or after that SCN. Such a delete comes from the redo log and describes
+  // the past: a row read later under the same key is a newer incarnation (the
+  // key was re-inserted, or another row was renamed to it), and deleting it
+  // would be wrong. This is what makes replaying a stretch of redo harmless.
+  sendDeletes(deletes: Array<{ key: string; scn: string }>, historic?: boolean): Promise<void>;
+}
+
+export async function openTableSession(
+  deps: SyncDeps,
+  table: TableConfig,
+  opts: SyncOptions,
+): Promise<TableSession> {
+  const { db, store, post } = deps;
+  const log = opts.log ?? console;
+  const name = `${table.schema}.${table.table}`;
+  const plan = buildScanPlan(table, await db.describeTable(table.schema, table.table));
+  const id = sourceId(opts.database, table);
+  const source: RecordSource = {
+    type: "oracle",
+    database: opts.database,
+    schema: table.schema,
+    table: table.table,
+    keyColumns: plan.keyColumns,
+  };
+
+  const stats: SyncStats = {
+    mode: "incremental",
+    scanned: 0,
+    sent: 0,
+    unchanged: 0,
+    deleted: 0,
+    deadLettered: 0,
+    watermark: "0",
+  };
+
+  // Rows written outside a full scan keep the generation of the last one; the
+  // next full scan re-stamps every row it reads anyway.
+  let writeGeneration = store.getTable(id).scanGeneration;
+
+  const deadLetter = (record: WireRecord, reason: string): void => {
+    store.appendDeadLetter({
+      timestamp: new Date(opts.now()).toISOString(),
+      source: name,
+      key: record.key,
+      operation: record.operation,
+      hash: record.operation === "upsert" ? record.hash : undefined,
+      scn: record.scn,
+      reason,
+    });
+    stats.deadLettered++;
+    log.error(
+      `${EVENT_DEAD_LETTER}: table=${name} operation=${record.operation} ` +
+        `key=${JSON.stringify(record.key)} reason="${reason}"`,
+    );
+  };
+
+  // The API applies a batch in order and stops at the first record it refuses.
+  // When it rejects one, split the batch in half and try each half again: the
+  // valid records get through (re-applying the ones that already did is a
+  // no-op) and the search narrows down to the record the API will not take.
+  const send = async (records: WireRecord[]): Promise<void> => {
+    try {
+      await retryWithBackoff(() => post(table.apiKey, source, records), opts.retry);
+    } catch (err) {
+      if (!(err instanceof PermanentError)) throw err;
+      if (records.length === 1) {
+        // Not stored as delivered, so it is offered again whenever the row is
+        // next read — it recovers by itself once the cause is fixed.
+        deadLetter(records[0], err.message);
+        return;
+      }
+      const middle = Math.ceil(records.length / 2);
+      await send(records.slice(0, middle));
+      await send(records.slice(middle));
+      return;
+    }
+    const upserts = records.filter((r): r is SourceRecord => r.operation === "upsert");
+    const deletes = records.filter((r): r is DeleteRecord => r.operation === "delete");
+    if (upserts.length > 0) store.setHashes(id, upserts, writeGeneration);
+    if (deletes.length > 0) store.markDeleted(id, deletes.map((r) => r.key));
+    stats.sent += upserts.length;
+    stats.deleted += deletes.length;
+  };
+
+  let batch: SourceRecord[] = [];
+  let batchBytes = 0;
+  // Rows a full scan read that need no delivery but must still be stamped.
+  let seen: string[] = [];
+  let seenGeneration = 0;
+  const flushSeen = (): void => {
+    if (seen.length === 0) return;
+    store.markSeen(id, seen, seenGeneration);
+    seen = [];
+  };
+
+  const flush = async (): Promise<void> => {
+    flushSeen();
+    if (batch.length === 0) return;
+    const records = batch;
+    batch = [];
+    batchBytes = 0;
+    await send(records);
+  };
+
+  const markSeen = (key: string, generation: number | undefined): void => {
+    if (generation === undefined) return;
+    seenGeneration = generation;
+    seen.push(key);
+    if (seen.length >= SEEN_BATCH) flushSeen();
+  };
+
+  return {
+    table,
+    name,
+    id,
+    plan,
+    stats,
+
+    async offer(record: SourceRecord, generation?: number): Promise<void> {
+      stats.scanned++;
+      if (generation !== undefined) writeGeneration = generation;
+
+      if (store.getHash(id, record.key) === record.hash) {
+        stats.unchanged++;
+        markSeen(record.key, generation);
+        return;
+      }
+
+      // Limits of the API. Checked here so that a row that can never be
+      // accepted costs neither a request nor the bisection of its batch. A
+      // refused row still exists in Oracle, so it is stamped as seen: a row
+      // ROOTKey holds an older version of must not be mistaken for a deleted
+      // one.
+      const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
+      const tooLong = oversizedValue(record);
+      if (bytes > opts.maxRecordBytes || tooLong !== undefined) {
+        deadLetter(
+          record,
+          tooLong !== undefined
+            ? `column "${tooLong}" holds more than ${MAX_STRING_BYTES} bytes, the most the API stores in one value`
+            : `record is ${bytes} bytes, above MAX_RECORD_BYTES=${opts.maxRecordBytes}`,
+        );
+        markSeen(record.key, generation);
+        return;
+      }
+
+      if (batch.length >= opts.batchSize || batchBytes + bytes > MAX_BATCH_BYTES) await flush();
+      batch.push(record);
+      batchBytes += bytes;
+    },
+
+    flush,
+
+    async sendDeletes(deletes, historic = false): Promise<void> {
+      // Everything queued before these deletes has to reach ROOTKey first.
+      await flush();
+      const due = new Map<string, DeleteRecord>();
+      for (const { key, scn } of deletes) {
+        const live = store.getLive(id, key);
+        if (!live || (historic && live.scn >= BigInt(scn))) continue;
+        due.set(key, { operation: "delete", key, scn });
+      }
+      const records = [...due.values()];
+      for (let i = 0; i < records.length; i += opts.batchSize) {
+        await send(records.slice(i, i + opts.batchSize));
+      }
+    },
+  };
+}
+
+/**
+ * Read the whole table and bring ROOTKey in line with it: send every row whose
+ * hash differs from the stored one, then mark deleted every row ROOTKey holds
+ * that the scan did not read.
+ *
+ * The scan stamps each row it reads with a generation number; the rows that
+ * are still live in the local state with an older stamp once the scan has
+ * completed are, by elimination, rows that no longer exist in Oracle. Nothing
+ * is held in memory for this, and a scan that fails half-way never reaches the
+ * comparison, so it can never produce a delete.
+ */
+export async function fullScan(
+  deps: SyncDeps,
+  session: TableSession,
+  opts: SyncOptions,
+): Promise<SyncStats> {
+  const { db, store } = deps;
+  const log = opts.log ?? console;
+  const { id, name, plan, stats } = session;
+  stats.mode = "full";
+
+  // Reported on full scans only (startup and the periodic one) — once per poll
+  // would bury every other log line.
+  for (const col of plan.skipped) {
+    log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.dataType}"`);
+  }
+  for (const column of plan.dropped) {
+    log.warn(`${EVENT_COLUMN_DROPPED}: table=${name} column="${column}"`);
+  }
+
+  // The generation is persisted before the scan starts. A scan that aborts
+  // leaves some rows stamped with it; the retry must not take those stamps for
+  // its own, or a row deleted between the two attempts would look "seen".
+  const state = store.getTable(id);
+  const generation = state.scanGeneration + 1;
+  store.setTable(id, { ...state, scanGeneration: generation });
+
+  let maxScn = 0n;
+  for await (const row of db.scan(plan.sql, "0")) {
+    const record = toRecord(plan, row);
+    const scn = BigInt(record.scn);
+    if (scn > maxScn) maxScn = scn;
+    await session.offer(record, generation);
+  }
+  await session.flush();
+  const watermark = maxScn.toString();
+
+  const known = store.countLive(id);
+  const gone = store.countUnseen(id, generation);
+  if (gone > 0) {
+    // A table that suddenly lost a large share of its rows is far more often
+    // an accident — a TRUNCATE, a failed load, ORACLE_TABLES pointing at the
+    // wrong schema — than an intent to delete them. ROOTKey is the recovery
+    // copy for exactly that case, so the deletions are held back until an
+    // operator confirms them by raising MAX_DELETE_PERCENT.
+    const suspicious =
+      opts.maxDeletePercent < 100 &&
+      known >= MASS_DELETE_MIN_ROWS &&
+      gone * 100 > known * opts.maxDeletePercent;
+    if (suspicious) {
+      log.error(
+        `${EVENT_MASS_DELETE}: table=${name} missing=${gone} known=${known} ` +
+          `max_delete_percent=${opts.maxDeletePercent} — no deletion was sent`,
+      );
+    } else {
+      // Paged by key, so a dead-lettered delete (still unseen, still live) is
+      // stepped over instead of being fetched again forever.
+      let after = "";
+      for (;;) {
+        const keys = store.listUnseen(id, generation, after, opts.batchSize);
+        if (keys.length === 0) break;
+        await session.sendDeletes(keys.map((key) => ({ key, scn: watermark })));
+        after = keys[keys.length - 1];
+      }
+    }
+  }
+
+  // A full scan saw every row, so its maximum is the true high-water mark even
+  // if that is lower than before (SCNs reset by a restore).
+  store.setTable(id, { watermark, lastFullScanAt: opts.now(), scanGeneration: generation });
+  stats.watermark = watermark;
+  return stats;
+}
+
+/**
+ * rowscn mode: bring ROOTKey up to date with one Oracle table.
  *
  * How changes are found: every row carries ORA_ROWSCN, the SCN of the last
  * commit that touched it (or its block). The scan asks for rows above the
@@ -61,6 +364,9 @@ export function sourceId(database: string, table: TableConfig): string {
  * ORA_ROWSCN is a conservative upper bound, so the scan can return rows that
  * did not change; the stored per-row hash filters those out.
  *
+ * A deleted row has no ORA_ROWSCN to find it by, so deletions are only
+ * discovered by the periodic full scan (see fullScan).
+ *
  * Delivery is at-least-once: a row's hash is stored only after ROOTKey accepted
  * it, and the watermark only advances after the whole scan succeeded. If
  * anything throws, the next cycle rescans from the old watermark and the hashes
@@ -71,128 +377,32 @@ export async function syncTable(
   table: TableConfig,
   opts: SyncOptions,
 ): Promise<SyncStats> {
-  const { db, store, post } = deps;
-  const log = opts.log ?? console;
-  const name = `${table.schema}.${table.table}`;
+  const { db, store } = deps;
+  const session = await openTableSession(deps, table, opts);
+  const { id, plan, stats } = session;
 
-  const plan = buildScanPlan(table, await db.describeTable(table.schema, table.table));
-  const id = sourceId(opts.database, table);
-  const source: RecordSource = {
-    type: "oracle",
-    database: opts.database,
-    schema: table.schema,
-    table: table.table,
-    keyColumns: plan.keyColumns,
-  };
-
-  // A periodic full scan is the safety net for everything the SCN watermark
-  // cannot know about: a database restored to an earlier point in time (SCNs
-  // go backwards), a table re-created by an import, a state file copied from
-  // another host. It costs one table scan and, thanks to the hashes, sends
-  // nothing that ROOTKey already has.
+  // A periodic full scan is also the safety net for everything the SCN
+  // watermark cannot know about: a database restored to an earlier point in
+  // time (SCNs go backwards), a table re-created by an import, a state file
+  // copied from another host. Thanks to the hashes it sends nothing that
+  // ROOTKey already has.
   const state = store.getTable(id);
-  const fullScanDue =
-    opts.fullScanIntervalMs > 0 &&
-    opts.now() - (state.lastFullScanAt ?? 0) >= opts.fullScanIntervalMs;
-  const full = state.watermark === undefined || fullScanDue;
-  const fromScn = full ? "0" : state.watermark!;
-
-  // Reported on full scans only (startup and the periodic one) — once per poll
-  // would bury every other log line.
-  if (full) {
-    for (const col of plan.skipped) {
-      log.warn(`${EVENT_COLUMN_SKIPPED}: table=${name} column="${col.name}" type="${col.dataType}"`);
-    }
+  if (state.watermark === undefined || fullScanDue(state, opts)) {
+    return fullScan(deps, session, opts);
   }
-
-  const stats: SyncStats = {
-    mode: full ? "full" : "incremental",
-    scanned: 0,
-    sent: 0,
-    unchanged: 0,
-    deadLettered: 0,
-    watermark: fromScn,
-  };
-
-  const deadLetter = (record: SourceRecord, reason: string): void => {
-    store.appendDeadLetter({
-      timestamp: new Date(opts.now()).toISOString(),
-      source: name,
-      key: record.key,
-      hash: record.hash,
-      scn: record.scn,
-      reason,
-    });
-    stats.deadLettered++;
-    log.error(`${EVENT_DEAD_LETTER}: table=${name} key=${JSON.stringify(record.key)} reason="${reason}"`);
-  };
-
-  // The API accepts or rejects a batch as a whole. When it rejects one, split
-  // it in half and try each half again: the valid records get through and the
-  // search narrows down to the record(s) the API will not take.
-  const send = async (records: SourceRecord[]): Promise<void> => {
-    try {
-      await retryWithBackoff(() => post(source, records), opts.retry);
-    } catch (err) {
-      if (!(err instanceof PermanentError)) throw err;
-      if (records.length === 1) {
-        // Not stored as delivered, so it is offered again whenever the row is
-        // next scanned — it recovers by itself once the cause is fixed.
-        deadLetter(records[0], err.message);
-        return;
-      }
-      const middle = Math.ceil(records.length / 2);
-      await send(records.slice(0, middle));
-      await send(records.slice(middle));
-      return;
-    }
-    store.setHashes(id, records);
-    stats.sent += records.length;
-  };
-
-  let batch: SourceRecord[] = [];
-  let batchBytes = 0;
-  const flush = async (): Promise<void> => {
-    if (batch.length === 0) return;
-    const records = batch;
-    batch = [];
-    batchBytes = 0;
-    await send(records);
-  };
 
   let maxScn = 0n;
-  for await (const row of db.scan(plan.sql, fromScn)) {
+  for await (const row of db.scan(plan.sql, state.watermark)) {
     const record = toRecord(plan, row);
-    stats.scanned++;
     const scn = BigInt(record.scn);
     if (scn > maxScn) maxScn = scn;
-
-    if (store.getHash(id, record.key) === record.hash) {
-      stats.unchanged++;
-      continue;
-    }
-
-    const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
-    if (bytes > opts.maxRecordBytes) {
-      deadLetter(record, `record is ${bytes} bytes, above MAX_RECORD_BYTES=${opts.maxRecordBytes}`);
-      continue;
-    }
-
-    if (batch.length >= opts.batchSize || batchBytes + bytes > MAX_BATCH_BYTES) await flush();
-    batch.push(record);
-    batchBytes += bytes;
+    await session.offer(record);
   }
-  await flush();
+  await session.flush();
 
-  // A full scan saw every row, so its maximum is the true high-water mark even
-  // if that is lower than before (SCNs reset by a restore). An incremental scan
-  // that returned nothing leaves the watermark where it was.
-  const watermark = full || maxScn > 0n ? maxScn.toString() : fromScn;
-  store.setTable(id, {
-    watermark,
-    lastFullScanAt: full ? opts.now() : state.lastFullScanAt,
-  });
+  // An incremental scan that returned nothing leaves the watermark where it was.
+  const watermark = maxScn > 0n ? maxScn.toString() : state.watermark;
+  store.setTable(id, { ...store.getTable(id), watermark });
   stats.watermark = watermark;
   return stats;
 }
-

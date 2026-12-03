@@ -1,6 +1,6 @@
 import oracledb from "oracledb";
 import type { Config } from "./config";
-import type { Cell, TableMeta } from "./schema";
+import { Cell, rowIdSql, ScanPlan, TableMeta } from "./schema";
 
 // The part of the database the sync logic depends on. Kept as an interface so
 // sync.ts can be tested without a database.
@@ -10,6 +10,9 @@ export interface SourceDb {
   // Rows whose ORA_ROWSCN is greater than `fromScn`, as one read-consistent
   // result set.
   scan(sql: string, fromScn: string): AsyncIterable<Cell[]>;
+  // The current values of the rows at these ROWIDs, in no particular order.
+  // A ROWID that no longer holds a row simply yields nothing.
+  fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]>;
   close(): Promise<void>;
 }
 
@@ -103,6 +106,31 @@ export async function openSource(cfg: Config["oracle"]): Promise<SourceDb> {
       } finally {
         await rs.close();
       }
+    },
+
+    async fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]> {
+      const read = async (ids: string[]): Promise<Cell[][]> => {
+        const binds: Record<string, string> = {};
+        ids.forEach((id, i) => {
+          binds[`r${i}`] = id;
+        });
+        try {
+          const result = await connection.execute<Cell[]>(rowIdSql(plan, ids.length), binds, options);
+          return result.rows ?? [];
+        } catch (err) {
+          // ORA-01410 "invalid ROWID": the ROWID belongs to a segment the
+          // table no longer has (it was truncated, moved or re-created since
+          // the change was logged). That row is not there to read — the same
+          // outcome as a deleted row, except that Oracle fails the whole
+          // statement, so the rest of the batch is read one by one.
+          if ((err as { errorNum?: number }).errorNum !== 1410) throw err;
+          if (ids.length === 1) return [];
+          const rows: Cell[][] = [];
+          for (const id of ids) rows.push(...(await read([id])));
+          return rows;
+        }
+      };
+      return read(rowIds);
     },
 
     async close(): Promise<void> {

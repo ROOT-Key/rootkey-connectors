@@ -1,9 +1,10 @@
 import type { Config } from "./config";
 import { FatalError } from "./errors";
+import { LogMinerDb, runMining } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { PostRecords } from "./rootkey";
 import type { StateStore } from "./state";
-import { syncTable } from "./sync";
+import { SyncOptions, SyncStats, syncTable } from "./sync";
 import type { RetryOptions } from "./retry";
 
 // Stable log markers for alerting. See README → "Observability".
@@ -13,6 +14,8 @@ export const EVENT_TABLE_FAILED = "rootkey.oracle.table_failed";
 
 export interface Deps {
   openSource: () => Promise<SourceDb>;
+  // Required when cfg.captureMode is "logminer".
+  openMiner?: () => Promise<LogMinerDb>;
   store: StateStore;
   post: PostRecords;
   now?: () => number;
@@ -24,9 +27,20 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function report(log: Pick<Console, "log">, name: string, stats: SyncStats): void {
+  if (stats.mode !== "full" && stats.sent === 0 && stats.deleted === 0 && stats.deadLettered === 0) {
+    return;
+  }
+  log.log(
+    `Synced ${name} (${stats.mode}): scanned=${stats.scanned} sent=${stats.sent} ` +
+      `unchanged=${stats.unchanged} deleted=${stats.deleted} dead_lettered=${stats.deadLettered} ` +
+      `watermark=${stats.watermark}`,
+  );
+}
+
 /**
  * One pass over every configured table. Never throws: a failure is logged with
- * a marker and the next cycle tries again from the same watermark, so the worst
+ * a marker and the next cycle tries again from the same position, so the worst
  * case of any error is a delay.
  *
  * Returns true when every table synced.
@@ -47,27 +61,39 @@ export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
   }
 
   let ok = true;
+  let miner: LogMinerDb | undefined;
   try {
-    const database = cfg.databaseLabel ?? (await db.databaseName());
+    const opts: SyncOptions = {
+      database: cfg.databaseLabel ?? (await db.databaseName()),
+      batchSize: cfg.batchSize,
+      maxRecordBytes: cfg.maxRecordBytes,
+      maxDeletePercent: cfg.maxDeletePercent,
+      fullScanIntervalMs: cfg.fullScanIntervalMinutes * 60_000,
+      now,
+      retry: deps.retry,
+      log,
+    };
+
+    if (cfg.captureMode === "logminer") {
+      // The redo log is one stream for the whole database, with one position.
+      // A table that failed could only be skipped by moving that position past
+      // its changes, so here a failure stops the cycle for every table.
+      if (!deps.openMiner) throw new Error("no LogMiner connection configured");
+      miner = await deps.openMiner();
+      const result = await runMining(
+        { db, miner, store: deps.store, post: deps.post },
+        cfg.tables,
+        { ...opts, skipPrerequisiteCheck: cfg.logminer.skipPrerequisiteCheck },
+      );
+      for (const { name, stats } of result.tables) report(log, name, stats);
+      return true;
+    }
 
     for (const table of cfg.tables) {
       const name = `${table.schema}.${table.table}`;
       try {
-        const stats = await syncTable({ db, store: deps.store, post: deps.post }, table, {
-          database,
-          batchSize: cfg.batchSize,
-          maxRecordBytes: cfg.maxRecordBytes,
-          fullScanIntervalMs: cfg.fullScanIntervalMinutes * 60_000,
-          now,
-          retry: deps.retry,
-          log,
-        });
-        if (stats.mode === "full" || stats.sent > 0 || stats.deadLettered > 0) {
-          log.log(
-            `Synced ${name} (${stats.mode}): scanned=${stats.scanned} sent=${stats.sent} ` +
-              `unchanged=${stats.unchanged} dead_lettered=${stats.deadLettered} watermark=${stats.watermark}`,
-          );
-        }
+        const stats = await syncTable({ db, store: deps.store, post: deps.post }, table, opts);
+        report(log, name, stats);
       } catch (err) {
         ok = false;
         if (err instanceof FatalError) {
@@ -82,11 +108,14 @@ export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
     }
   } catch (err) {
     ok = false;
-    log.error(`${EVENT_CYCLE_FAILED}: reason="${message(err)}"`);
+    const marker = err instanceof FatalError ? EVENT_FATAL : EVENT_CYCLE_FAILED;
+    log.error(`${marker}: reason="${message(err)}"`);
   } finally {
-    await db.close().catch(() => {
-      // The connection is being discarded either way.
-    });
+    for (const connection of [miner, db]) {
+      await connection?.close().catch(() => {
+        // The connection is being discarded either way.
+      });
+    }
   }
   return ok;
 }

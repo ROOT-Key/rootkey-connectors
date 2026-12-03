@@ -4,10 +4,10 @@ module.exports = {
   testEnvironment: "node",
   testMatch: ["**/src/**/*.test.ts"],
   collectCoverage: true,
-  // oracle.ts is the thin I/O wrapper around the node-oracledb driver. It is
+  // oracle.ts and logminer.ts are the thin I/O wrappers around the node-oracledb driver. They are
   // exercised against a real database (see README → "Testing"), not by mocks —
   // a mocked driver would only assert that we call the mock.
-  collectCoverageFrom: ["src/**/*.ts", "!src/**/*.test.ts", "!src/oracle.ts", "!src/main.ts"],
+  collectCoverageFrom: ["src/**/*.ts", "!src/**/*.test.ts", "!src/oracle.ts", "!src/logminer.ts", "!src/main.ts"],
   coverageReporters: ["text", "lcov", "json-summary"],
   coverageThreshold: {
     global: {

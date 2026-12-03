@@ -1,5 +1,6 @@
 import { loadConfig } from "./config";
 import { runForever } from "./index";
+import { openLogMiner } from "./logminer";
 import { openSource } from "./oracle";
 import { postRecords } from "./rootkey";
 import { StateStore } from "./state";
@@ -21,7 +22,8 @@ async function main(): Promise<void> {
 
   const tables = cfg.tables.map((t) => `${t.schema}.${t.table}`).join(", ");
   console.log(
-    `ROOTKey Oracle connector started: tables=[${tables}] poll=${cfg.pollIntervalSeconds}s ` +
+    `ROOTKey Oracle connector started: tables=[${tables}] capture=${cfg.captureMode} ` +
+      `poll=${cfg.pollIntervalSeconds}s ` +
       `full_scan=${cfg.fullScanIntervalMinutes}min api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}`,
   );
 
@@ -31,9 +33,11 @@ async function main(): Promise<void> {
       {
         openSource: () => openSource(cfg.oracle),
         store,
-        post: (source, records) =>
+        openMiner: () => openLogMiner(cfg),
+        post: (apiKey, source, records) =>
           postRecords(
-            { apiUrl: cfg.rootkeyApiUrl, apiKey: cfg.rootkeyApiKey, recordsPath: cfg.rootkeyRecordsPath },
+            { apiUrl: cfg.rootkeyApiUrl, recordsPath: cfg.rootkeyRecordsPath },
+            apiKey,
             source,
             records,
           ),

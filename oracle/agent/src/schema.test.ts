@@ -1,6 +1,14 @@
-import { buildScanPlan, hashData, toRecord, TableMeta } from "./schema";
+import {
+  buildScanPlan,
+  hashData,
+  keyFromText,
+  oversizedValue,
+  rowIdSql,
+  toRecord,
+  TableMeta,
+} from "./schema";
 
-const T = { schema: "HR", table: "EMPLOYEES" };
+const T = { schema: "HR", table: "EMPLOYEES", apiKey: "k" };
 
 function meta(columns: Array<[string, string]>, primaryKey: string[] = ["ID"]): TableMeta {
   return { columns: columns.map(([name, dataType]) => ({ name, dataType })), primaryKey };
@@ -57,7 +65,7 @@ describe("buildScanPlan", () => {
         ["OLD", "LONG"],
       ]),
     );
-    expect(plan.columns).toEqual([{ name: "ID", kind: "number" }]);
+    expect(plan.columns).toEqual([{ name: "ID", kind: "number", dataType: "NUMBER" }]);
     expect(plan.skipped.map((c) => c.name)).toEqual(["DOC", "OLD"]);
     expect(plan.sql).not.toContain("SSN");
   });
@@ -103,6 +111,7 @@ describe("toRecord", () => {
   it("converts cells and uses the single key column as the key", () => {
     const rec = toRecord(plan, ["1763786", "42", ".5", "Ana", Buffer.from([0, 255, 16])]);
     expect(rec).toEqual({
+      operation: "upsert",
       key: "42",
       scn: "1763786",
       hash: hashData({ ID: 42, N: 0.5, NAME: "Ana", PHOTO: "AP8Q" }),
@@ -167,5 +176,78 @@ describe("hashData", () => {
     const hashes = inputs.map((d) => hashData(d));
     expect(new Set(hashes).size).toBe(hashes.length);
     expect(hashes[0]).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+});
+
+describe("limits of the ROOTKey API", () => {
+  it("refuses a table with more than 100 columns, and accepts it once columns are excluded", () => {
+    const columns = Array.from({ length: 101 }, (_, i): [string, string] => [`C${i}`, "NUMBER"]);
+    expect(() => buildScanPlan({ ...T, keyColumns: ["C0"] }, meta(columns))).toThrow(
+      "101 columns, but a ROOTKey record holds at most 100",
+    );
+    const plan = buildScanPlan({ ...T, keyColumns: ["C0"], excludeColumns: ["C100"] }, meta(columns));
+    expect(plan.columns).toHaveLength(100);
+  });
+
+  it("lists the columns the API drops by name", () => {
+    const plan = buildScanPlan(
+      T,
+      meta([
+        ["ID", "NUMBER"],
+        ["__INTERNAL", "NUMBER"],
+        ["constructor_id", "NUMBER"],
+        ["CONSTRUCTOR", "NUMBER"],
+      ]),
+    );
+    expect(plan.dropped).toEqual(["__INTERNAL", "constructor_id"]);
+  });
+
+  it("finds a value above 65,536 bytes, counted in UTF-8", () => {
+    const plan = buildScanPlan(
+      T,
+      meta([
+        ["ID", "NUMBER"],
+        ["NAME", "VARCHAR2"],
+      ]),
+    );
+    const record = (name: string) => toRecord(plan, ["1", "1", name]);
+    expect(oversizedValue(record("x".repeat(65_536)))).toBeUndefined();
+    expect(oversizedValue(record("x".repeat(65_537)))).toBe("NAME");
+    expect(oversizedValue(record("é".repeat(32_769)))).toBe("NAME");
+  });
+});
+
+describe("reading rows by ROWID", () => {
+  it("restricts the planned SELECT to the given rows", () => {
+    const plan = buildScanPlan(T, meta([["ID", "VARCHAR2"]]));
+    expect(rowIdSql(plan, 2)).toBe(
+      `SELECT TO_CHAR(t.ORA_ROWSCN), t."ID" FROM "HR"."EMPLOYEES" t ` +
+        `WHERE t.ROWID IN (CHARTOROWID(:r0), CHARTOROWID(:r1))`,
+    );
+  });
+});
+
+describe("keyFromText", () => {
+  it("builds the same key as toRecord from the key columns alone", () => {
+    const plan = buildScanPlan(
+      { ...T, keyColumns: ["B", "A"] },
+      meta([
+        ["A", "VARCHAR2"],
+        ["B", "NUMBER"],
+        ["X", "VARCHAR2"],
+      ]),
+    );
+    expect(keyFromText(plan, [".5", "A-1"])).toBe(toRecord(plan, ["1", "A-1", ".5", "x"]).key);
+    expect(keyFromText(plan, [".5", "A-1"])).toBe('[0.5,"A-1"]');
+
+    const single = buildScanPlan(
+      T,
+      meta([
+        ["ID", "NUMBER"],
+        ["X", "VARCHAR2"],
+      ]),
+    );
+    expect(keyFromText(single, ["12345678901234567890"])).toBe("12345678901234567890");
+    expect(keyFromText(single, ["42"])).toBe(toRecord(single, ["1", "42", "x"]).key);
   });
 });
