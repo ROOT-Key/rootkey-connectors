@@ -332,7 +332,7 @@ resource "azurerm_function_app_flex_consumption" "func" {
   # flag needed, no function.json files. The Worker registers functions in code
   # via app.http()/app.timer()/app.storageQueue().
   runtime_name    = "node"
-  runtime_version = "22"
+  runtime_version = "24"
 
   # 512 MB is sufficient for our streaming workload (file pipes through, never
   # buffers the whole content in memory). Larger sizes increase GB-s cost

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ── Build: compile TypeScript ──────────────────────────────────────────────────
-FROM node:22-bookworm-slim AS build
+FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -10,7 +10,7 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 # ── Runtime ────────────────────────────────────────────────────────────────────
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 ENV NODE_ENV=production \
     STATE_DIR=/var/lib/rootkey-postgres
 WORKDIR /app
@@ -26,5 +26,5 @@ VOLUME /var/lib/rootkey-postgres
 # ROOTKey API) and writes to its state directory.
 USER node
 
-# The built-in SQLite module still prints an ExperimentalWarning on Node 22.
+# The built-in SQLite module printed an ExperimentalWarning on Node 22; Node 24 no longer does, so the flag is now a no-op that can be dropped.
 CMD ["node", "--disable-warning=ExperimentalWarning", "dist/main.js"]

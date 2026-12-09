@@ -1,6 +1,6 @@
 # PostgreSQL Connector
 
-Protects the rows of selected PostgreSQL tables in ROOTKey. A small agent (TypeScript, Node.js 22) runs in your network, reads the tables you list with a read-only database role, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in PostgreSQL, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored.
+Protects the rows of selected PostgreSQL tables in ROOTKey. A small agent (TypeScript, Node.js 24) runs in your network, reads the tables you list with a read-only database role, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in PostgreSQL, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored.
 
 > **Status: preview.** The agent needs a ROOTKey API that serves `POST /api-v1/connectors/records` for connectors of type `postgres`, as described under [API contract](#api-contract-v2). Against an API without it, the agent logs `rootkey.connector.fatal` on every cycle and delivers nothing. It loses nothing either: no position advances until ROOTKey has accepted the rows.
 
@@ -171,7 +171,7 @@ If the content of a skipped column must be protected, expose it in a supported t
 
   The server setting, the publication and each table's identity are checked at the start of every cycle; if one is missing the agent delivers nothing, creates no slot, and logs `rootkey.postgres.cycle_failed` with the statement that fixes it. A role without `REPLICATION` fails with PostgreSQL's own `permission denied to use replication slots`.
 - Network access from the agent to PostgreSQL and, outbound over HTTPS, to the ROOTKey API.
-- Docker, or Node.js 22.13+ to run the agent directly.
+- Docker, or Node.js 24+ to run the agent directly.
 - One connector per table, created in the ROOTKey dashboard, and its **Connector API Key**.
 
 ## Setup
