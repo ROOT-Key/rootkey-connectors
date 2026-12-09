@@ -1,6 +1,6 @@
 # SharePoint Connector
 
-Deploys a serverless integration into your Azure subscription. An Azure Function App (TypeScript, Node.js 22, **Flex Consumption** plan) discovers **every document library (drive) on a SharePoint site**, subscribes to Microsoft Graph change notifications for each, and streams new or updated files to the ROOTKey API using your Connector API Key.
+Deploys a serverless integration into your Azure subscription. An Azure Function App (TypeScript, Node.js 24, **Flex Consumption** plan) discovers **every document library (drive) on a SharePoint site**, subscribes to Microsoft Graph change notifications for each, and streams new or updated files to the ROOTKey API using your Connector API Key.
 
 **Multi-drive by design:** a single connector instance covers every document library on the site. When you add a new library to the site, the connector picks it up automatically on its next 12-hour reconciliation cycle — no extra installation, no extra Terraform.
 
@@ -10,7 +10,7 @@ Deploys a serverless integration into your Azure subscription. An Azure Function
 
 | Resource | Purpose |
 |---|---|
-| `azurerm_function_app_flex_consumption` | The connector itself (Node.js 22, Flex Consumption plan, HTTPS-only, 512 MB instances by default). |
+| `azurerm_function_app_flex_consumption` | The connector itself (Node.js 24, Flex Consumption plan, HTTPS-only, 512 MB instances by default). |
 | `azurerm_service_plan` (FC1) | Flex Consumption plan; pay per execution + GB-second. Replaces Linux Consumption (Y1), which is in the **Retiring** state in several regions. |
 | `azurerm_storage_container` (`deploymentpackage`) | Holds the Function App's deployment zip. Flex Consumption pulls the bundle from here at boot. |
 | `azurerm_storage_account` | Function backing + per-drive delta state + DLQ + lock blobs. |

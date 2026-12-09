@@ -1,6 +1,6 @@
 # OneDrive Connector
 
-Deploys a serverless integration into your Azure subscription. An Azure Function App (TypeScript, Node.js 22, **Flex Consumption** plan) receives Microsoft Graph change notifications for a OneDrive drive, runs a delta query to identify new/updated files, and streams each file to the ROOTKey API using your Connector API Key.
+Deploys a serverless integration into your Azure subscription. An Azure Function App (TypeScript, Node.js 24, **Flex Consumption** plan) receives Microsoft Graph change notifications for a OneDrive drive, runs a delta query to identify new/updated files, and streams each file to the ROOTKey API using your Connector API Key.
 
 **Why the full file is uploaded:** ROOTKey's cyber resilience guarantee covers recovery — not just detection. Anchoring a hash alone cannot restore a corrupted or encrypted file. The full file content is required so ROOTKey can return the verified original on demand.
 
@@ -8,7 +8,7 @@ Deploys a serverless integration into your Azure subscription. An Azure Function
 
 | Resource | Purpose |
 |---|---|
-| `azurerm_function_app_flex_consumption` | The connector itself (Node.js 22, Flex Consumption plan, HTTPS-only, 512 MB instances by default). |
+| `azurerm_function_app_flex_consumption` | The connector itself (Node.js 24, Flex Consumption plan, HTTPS-only, 512 MB instances by default). |
 | `azurerm_service_plan` (FC1) | Flex Consumption plan; pay per execution + GB-second. Replaces Linux Consumption (Y1), which is in the **Retiring** state in several regions. |
 | `azurerm_storage_container` (`deploymentpackage`) | Holds the Function App's deployment zip. Flex Consumption pulls the bundle from here at boot. |
 | `azurerm_storage_account` | Function backing + delta cursor state + DLQ. |

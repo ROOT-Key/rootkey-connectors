@@ -1,6 +1,6 @@
 # Oracle Database Connector
 
-Protects the rows of selected Oracle Database 19c tables in ROOTKey. A small agent (TypeScript, Node.js 22) runs in your network, reads the tables you list with a read-only database user, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in Oracle, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored.
+Protects the rows of selected Oracle Database 19c tables in ROOTKey. A small agent (TypeScript, Node.js 24) runs in your network, reads the tables you list with a read-only database user, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in Oracle, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored.
 
 > **Status: preview.** The agent needs a ROOTKey API that serves `POST /api-v1/connectors/records` as described under [API contract](#api-contract-v2). Against an API without it, the agent logs `rootkey.connector.fatal` on every poll and delivers nothing. It loses nothing either: no position advances until ROOTKey has accepted the rows.
 
@@ -154,7 +154,7 @@ The connector has no workaround for the first three: if the content of such a co
 - Oracle Database **19c** (single instance, RAC, or a PDB of a multitenant database). `rowscn` mode only uses features available since 12.1.0.2.
 - For `logminer` mode: `ARCHIVELOG` mode and minimal supplemental logging — both checked at startup, with a precise error if missing — and archived logs kept on disk for longer than the agent may be stopped.
 - Network access from the agent to the database listener and, outbound over HTTPS, to the ROOTKey API.
-- Docker, or Node.js 22.13+ to run the agent directly.
+- Docker, or Node.js 24+ to run the agent directly.
 - One connector per table, created in the ROOTKey dashboard, and its **Connector API Key**.
 
 ## Setup

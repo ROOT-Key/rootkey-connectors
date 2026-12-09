@@ -1,6 +1,6 @@
 # AWS S3 Connector
 
-Deploys a serverless integration into your AWS account. An EventBridge rule listens for new objects in the monitored S3 bucket and invokes a Lambda function (TypeScript, Node.js 22) that streams each file to the ROOTKey API using your Connector API Key.
+Deploys a serverless integration into your AWS account. An EventBridge rule listens for new objects in the monitored S3 bucket and invokes a Lambda function (TypeScript, Node.js 24) that streams each file to the ROOTKey API using your Connector API Key.
 
 **Why the full file is uploaded:** ROOTKey's cyber resilience guarantee covers recovery — not just detection. Anchoring a hash alone cannot restore a corrupted or encrypted file. The full file content is required so ROOTKey can return the verified original on demand.
 
@@ -8,7 +8,7 @@ Deploys a serverless integration into your AWS account. An EventBridge rule list
 
 | Resource | Purpose |
 |---|---|
-| `aws_lambda_function` | The connector itself (Node.js 22). |
+| `aws_lambda_function` | The connector itself (Node.js 24). |
 | `aws_cloudwatch_event_rule` + `aws_cloudwatch_event_target` | Routes `s3:Object Created` events from EventBridge to the Lambda. |
 | `aws_lambda_permission` | Allows EventBridge to invoke the Lambda, scoped to your account. |
 | `aws_secretsmanager_secret` (+ version) | Stores the ROOTKey API key. The Lambda reads it at cold start; it is **not** stored in plain text as a Lambda env var. |
