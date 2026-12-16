@@ -380,13 +380,14 @@ function planColumn(col: ColumnMeta): PlannedColumn | undefined {
     if (col.bitData) return binaryColumn(col.name, type, ref);
     // CHARACTER(n) is padded with blanks to its length: the padding is not
     // data, so it is not sent. VARCHAR is sent exactly as stored.
-    // LONG VARCHAR cannot be given to most functions; as a VARCHAR it can.
-    const base = t === "CHARACTER" ? `RTRIM(${ref})` : t === "LONG VARCHAR" ? `CAST(${ref} AS VARCHAR(32700))` : ref;
-    return textColumn(col.name, type, base, false);
+    // LONG VARCHAR (up to 32,700 bytes, more than a VARCHAR holds) cannot be given to the
+    // functions the text guard uses; as a CLOB it can, and is guarded like one.
+    if (t === "LONG VARCHAR") return lobColumn(col.name, type, `CAST(${ref} AS CLOB(32700))`);
+    return textColumn(col.name, type, t === "CHARACTER" ? `RTRIM(${ref})` : ref, false);
   }
   if (GRAPHIC_TYPES.has(t)) {
-    const base = t === "GRAPHIC" ? `RTRIM(${ref})` : t === "LONG VARGRAPHIC" ? `CAST(${ref} AS VARGRAPHIC(16350))` : ref;
-    return textColumn(col.name, type, base, true);
+    if (t === "LONG VARGRAPHIC") return lobColumn(col.name, type, `CAST(${ref} AS DBCLOB(16350))`);
+    return textColumn(col.name, type, t === "GRAPHIC" ? `RTRIM(${ref})` : ref, true);
   }
   if (t === "CLOB" || t === "DBCLOB") return lobColumn(col.name, type, ref);
   if (t === "BLOB") return binaryColumn(col.name, type, ref);

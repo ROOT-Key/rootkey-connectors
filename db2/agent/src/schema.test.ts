@@ -171,9 +171,12 @@ describe("the SQL that renders each type", () => {
     expect(sqlOf(column("S", "CHARACTER", { length: 10 }))[1]).toBe('LENGTH(RTRIM(t."S"), CODEUNITS32)');
     // GRAPHIC is UTF-16 inside the database: no U+FFFD probe.
     expect(sqlOf(column("S", "VARGRAPHIC", { length: 5 }))).toHaveLength(3);
-    // LONG VARCHAR cannot be given to those functions as it is.
-    expect(sqlOf(column("S", "LONG VARCHAR"))[0]).toBe('CAST(t."S" AS VARCHAR(32700))');
-    expect(sqlOf(column("S", "LONG VARGRAPHIC"))[0]).toBe('CAST(t."S" AS VARGRAPHIC(16350))');
+    // LONG VARCHAR / LONG VARGRAPHIC cannot be given to those functions as they are: they are guarded as large objects.
+    expect(sqlOf(column("S", "LONG VARCHAR"))).toEqual([
+      'CASE WHEN LENGTH(CAST(t."S" AS CLOB(32700)), CODEUNITS32) <= 65536 THEN CAST(t."S" AS CLOB(32700)) END',
+      'LENGTH(CAST(t."S" AS CLOB(32700)), CODEUNITS32)',
+    ]);
+    expect(sqlOf(column("S", "LONG VARGRAPHIC"))[0]).toContain('CAST(t."S" AS DBCLOB(16350))');
   });
 
   it("guards large objects inside the database and reports their length", () => {

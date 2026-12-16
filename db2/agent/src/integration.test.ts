@@ -725,7 +725,13 @@ suite(`Db2 integration${SKIP ? ` (skipped: ${SKIP})` : ""}`, () => {
       await sql("CREATE TABLE NOGRN (ID INTEGER NOT NULL PRIMARY KEY)");
       await sql("INSERT INTO GRN VALUES (1,'a'),(2,'b')");
       await sql(`REVOKE CONNECT ON DATABASE FROM USER ${user}`).catch(() => undefined);
-      await expect(openSource({ ...conn, ...asRestricted })).rejects.toThrow(/SQL1060N/);
+      // Only meaningful where PUBLIC has no CONNECT (a database created RESTRICTIVE, or one that had it revoked): by default Db2 grants it to everyone.
+      const publicConnect = (await sql("SELECT CONNECTAUTH FROM SYSCAT.DBAUTH WHERE GRANTEE = 'PUBLIC' AND GRANTEETYPE = 'G'")) as string[][];
+      if (publicConnect[0]?.[0] === "N" || publicConnect.length === 0) {
+        await expect(openSource({ ...conn, ...asRestricted })).rejects.toThrow(/SQL1060N/);
+      } else {
+        console.warn("PUBLIC holds CONNECT on this database: the 'cannot connect before the grant' step was not checked");
+      }
 
       // These two statements are the whole of create-connector-user.sql.
       await sql(`GRANT CONNECT ON DATABASE TO USER ${user}`);
@@ -957,6 +963,23 @@ suite(`Db2 integration${SKIP ? ` (skipped: ${SKIP})` : ""}`, () => {
       await cycle(cfg, noSleep);
       expect(out.lines.filter((l) => l.includes("table_failed"))).toEqual([]);
       expect(live("GK8")).toEqual(["a", "b", "c", "d"].map((c) => c.repeat(500)));
+    }, 90_000);
+
+    it("delivers every kind of text column unchanged, so the guard refuses nothing it should accept", async () => {
+      await sql(
+        "CREATE TABLE GV0 (ID INT NOT NULL PRIMARY KEY, C CHAR(8), V VARCHAR(40), U VARCHAR(5 CODEUNITS32), L LONG VARCHAR, G GRAPHIC(4), VG VARGRAPHIC(10), LG LONG VARGRAPHIC)",
+      );
+      await sql("INSERT INTO GV0 VALUES (1, 'ab', 'héllo € 日本 😀', '日本😀', 'long text  ', '日本', 'vg 😀', 'lg')");
+      await sql("INSERT INTO GV0 VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+      await sql("INSERT INTO GV0 VALUES (3, '', '', '', '', '', '', '')");
+      await sql("INSERT INTO GV0 VALUES (4, 'é', ?, ?, 'x', 'é', 'é', 'é')", ["a\uFFFDb", "\uFFFD"]);
+      await cycle(config("GV0"));
+      expect(letters()).toEqual([]);
+      const data = Object.fromEntries(sentRecords().map((r) => [r.key, r.data]));
+      expect(data["1"]).toMatchObject({ C: "ab", V: "héllo € 日本 😀", U: "日本😀", L: "long text  ", G: "日本", VG: "vg 😀", LG: "lg" });
+      expect(data["2"]).toMatchObject({ C: null, V: null, U: null, L: null, G: null, VG: null, LG: null });
+      expect(data["3"]).toMatchObject({ C: "", V: "", U: "", L: "", G: "", VG: "", LG: "" });
+      expect(data["4"]).toMatchObject({ C: "é", V: "a\uFFFDb", U: "\uFFFD" });
     }, 90_000);
 
     it("does not deliver 'x\\0y' as 'x', nor a CHAR of NULs as an empty string, and keeps the record alive", async () => {
