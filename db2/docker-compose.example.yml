@@ -5,6 +5,7 @@
 #   printf '%s' 'rk_conn_…'  > secrets/key_app_orders      # one key per table
 #   printf '%s' 'rk_conn_…'  > secrets/key_app_ledger
 #   printf '%s' '…'          > secrets/db2_password
+#   cp ca.pem secrets/db2_server_cert.pem                 # the CA of the Db2 server certificate
 #   chmod 644 secrets/*     # read by the container's user (uid 1000); the 700
 #                           # directory is what keeps other host users out
 #   docker compose -f docker-compose.example.yml up -d --build
@@ -23,13 +24,15 @@ services:
       # API Keys are referenced from DB2_TABLES in .env, one per table:
       #   {"schema":"APP","table":"ORDERS","apiKeyFile":"/run/secrets/key_app_orders"}
       DB2_PASSWORD_FILE: /run/secrets/db2_password
-      # The server certificate, when DB2_SSL=true:
-      # DB2_SSL_CERT_FILE: /run/secrets/db2_server_cert
+      # TLS is on by default: the CA (or the self-signed server certificate)
+      # the Db2 server certificate is checked against. To run without TLS, which
+      # sends rows and password in clear text, remove this and set DB2_SSL=false.
+      DB2_SSL_CERT_FILE: /run/secrets/db2_server_cert
     secrets:
       - key_app_orders
       - key_app_ledger
       - db2_password
-      # - db2_server_cert
+      - db2_server_cert
     volumes:
       # One entry per protected row (its key and a hash): about 140 bytes per
       # row, so size it for the tables you protect. Losing this volume is safe
@@ -51,8 +54,8 @@ secrets:
     file: ./secrets/key_app_ledger
   db2_password:
     file: ./secrets/db2_password
-  # db2_server_cert:
-  #   file: ./secrets/db2_server_cert.pem
+  db2_server_cert:
+    file: ./secrets/db2_server_cert.pem
 
 volumes:
   rootkey-db2-state:

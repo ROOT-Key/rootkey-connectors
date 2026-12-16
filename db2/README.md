@@ -2,7 +2,7 @@
 
 Protects the rows of selected Db2 tables in ROOTKey. A small agent (TypeScript, Node.js 22) runs in your network, reads the tables you list with a read-only database user, and sends every new or changed row to the ROOTKey API as a versioned record. When a row is deleted in Db2, its record is **marked deleted** in ROOTKey — it is not removed: the record and its whole version history stay, and it can be restored. Deleted records are kept for the organisation's retention period after the delete, then purged. The default is 3 years (1,095 days); it can be configured per organisation.
 
-> **Status: preview. Verified on Db2 for Linux, UNIX and Windows 12.1.6 (IBM's community container, Linux x86_64) only.** Nothing else — other Db2 versions, other platforms, a real TLS handshake — has been verified. Read [What was verified, and what was not](#what-was-verified-and-what-was-not) before pointing it at anything else. The agent needs a ROOTKey API that serves `POST /api-v1/connectors/records` for connectors of type `db2`, as described under [API contract](#api-contract). Against an API without it, the agent logs `rootkey.connector.fatal` on every cycle and delivers nothing. It loses nothing either: no position advances until ROOTKey has accepted the rows.
+> **Status: preview. Verified on Db2 for Linux, UNIX and Windows 12.1.6 (IBM's community container, Linux x86_64) only.** Nothing else — other Db2 versions, other platforms — has been verified. TLS is on by default and was verified against that server (see [TLS](#tls)). Read [What was verified, and what was not](#what-was-verified-and-what-was-not) before pointing it at anything else. The agent needs a ROOTKey API that serves `POST /api-v1/connectors/records` for connectors of type `db2`, as described under [API contract](#api-contract). Against an API without it, the agent logs `rootkey.connector.fatal` on every cycle and delivers nothing. It loses nothing either: no position advances until ROOTKey has accepted the rows.
 
 **Why the full row is sent:** ROOTKey's cyber resilience guarantee covers recovery — not just detection. A hash alone can tell you a row was tampered with; it cannot give you the row back. Each record therefore carries the row's column values, and every change becomes a new version of that record.
 
@@ -31,7 +31,7 @@ These are the things most likely to matter in a real deployment. Each is explain
 6. **No end-to-end throughput has been measured through this agent.** The only API-level figure is the backend's own: roughly 1,100–1,800 new rows per second per agent, measured locally with 100 rows per request — never end to end through this agent and never on a customer's infrastructure. The numbers measured here ([below](#what-was-verified-and-what-was-not)) are the *read side* only.
 7. **`rowchange` mode cannot see deletes** on its own, and its change stamp is the time of the *write*, not of the commit: it relies on an overlap and on a periodic full read. See [`rowchange`](#rowchange-mode).
 8. **The Db2 client code page is forced to UTF-8** by the agent. Without that, non-ASCII text is silently corrupted (see [Things found by running it](#things-found-by-running-it)).
-9. **`DB2_SSL` defaults to `false`.** Unless you set it to `true`, the rows and the database password cross the network unencrypted. A real TLS handshake with a Db2 server has not been verified (see below).
+9. **TLS is on by default, and `DB2_PORT` must then be the server's TLS port.** The agent verifies the server certificate and that it names `DB2_HOST`, and never falls back to plain text. A plain-text port (usually 50000) is refused at start, in seconds, with a message naming the likely cause. `DB2_SSL=false` is an explicit opt-out: the rows and the database password then cross the network unencrypted and the server is not authenticated; the agent logs `rootkey.db2.tls_disabled` at every start. See [TLS](#tls). Only one server, one driver and one certificate layout were tried (see below).
 
 ## Capture modes
 
@@ -107,7 +107,7 @@ A delete is sent as its own operation and ROOTKey marks the record deleted (`del
 - **A rejected connector stops the cycle.** 401/403/404/410 mean the key is wrong, belongs to a connector of another type, or its ROOTKey table was deleted or paused — every record would fail. Nothing is dead-lettered; the agent logs `rootkey.connector.fatal` and tries again next cycle.
 - **Tables are independent.** One failing table (dropped, privilege revoked) does not stop the others.
 - **A fresh connection per cycle.** The agent holds no connection between cycles, so database restarts and firewall idle timeouts need no handling.
-- **A logon that never answers ends the process.** A server that accepts the connection and then says nothing (the way to meet this: `DB2_SSL=true` against a port that does not speak TLS) blocks IBM's driver without end — tested, and no driver keyword ends it. The agent gives the logon 90 seconds, then logs `rootkey.connector.fatal` and ends itself, so that the container's restart policy brings it back; carrying on would use up Node's thread pool a cycle at a time. Nothing is lost by it: the local state is crash-safe.
+- **A logon that never answers ends the process.** A server that accepts the connection and then says nothing blocks IBM's driver without end — tested, and no driver keyword ends it. The commonest way to meet it, TLS against a plain port, never gets that far: a preflight catches it first (see [TLS](#tls)). The agent gives the logon 90 seconds, then logs `rootkey.connector.fatal` and ends itself, so that the container's restart policy brings it back; carrying on would use up Node's thread pool a cycle at a time. Nothing is lost by it: the local state is crash-safe.
 - **The cursor never reads uncommitted data**, and a reader does not wait for writers when the database uses currently-committed semantics (the default of a new database). On a database where that is switched off (`CUR_COMMIT = DISABLED`) a page can wait for a lock held by a writer; that case was not tested.
 
 ## Limitations — read before deploying
@@ -177,16 +177,46 @@ A key column of a skipped type is refused. A key column with a reserved name is 
 - Db2 for Linux, UNIX and Windows **12.1** (verified on 12.1.6). Other versions: see the limits above.
 - A user that can connect and `SELECT` the tables — [`sql/create-connector-user.sql`](sql/create-connector-user.sql). Nothing else. Db2 LUW users are operating-system (or LDAP/Kerberos) accounts, so the script grants; creating the account is a step you do first.
 - For `rowchange`: a `ROW CHANGE TIMESTAMP` column on each table (see above).
-- Network access from the agent to Db2 (port 50000 by default) and, outbound over HTTPS, to the ROOTKey API.
+- Network access from the agent to Db2 (`DB2_PORT`, 50000 by default, which is Db2's usual plain-text port; with TLS on, the port of the TLS listener) and, outbound over HTTPS, to the ROOTKey API.
 - Docker, or Node.js 22.13+ and IBM's CLI driver (via `npm install`) to run the agent directly.
 - **Statistics on the tables.** A table that has never had `RUNSTATS` gets a poor plan for the paged read: measured at about a quarter of the speed (5,400 versus 22,000 rows/s on the test table). Db2's automatic statistics normally take care of it; a freshly loaded table may wait.
 - One connector per table, created in the ROOTKey dashboard, and its **Connector API Key**.
+
+## TLS
+
+TLS is on unless you turn it off. What that means, exactly:
+
+- The agent connects with `SECURITY=SSL`. The Db2 client verifies the server certificate against `DB2_SSL_CERT_FILE` (the CA that signed it, or the server certificate itself) and, because the agent sets `SSLClientHostnameValidation=BASIC`, that the certificate's subject alternative names include `DB2_HOST` as written (a name or an IP address).
+- **It fails closed.** There is no mode that connects over TLS without verifying (the PostgreSQL agent's `require` has no Db2 counterpart here, on purpose) and no retry without TLS. A certificate that cannot be verified, or does not name the host, ends the logon with an error naming the likely cause; the agent never sends the password in clear text because TLS failed.
+- Without `DB2_SSL_CERT_FILE` the driver's own default trust applies. Tested: a server whose certificate was signed by a private CA is refused. Not tested: a certificate signed by a public CA.
+- **The port.** TLS needs a TLS listener, normally on a port other than the plain 50000 (`SSL_SVCENAME` on the server; set `DB2_PORT` to it). Pointing TLS at a plain port makes IBM's driver block for ever (tested). So before it logs on, the agent opens its own TLS handshake to `DB2_HOST:DB2_PORT` (no credentials are sent; the certificate is not judged there) and waits at most 10 seconds. If none completes it refuses with `did not complete a TLS handshake … most likely a plain-text Db2 port`; at start that ends the agent with `rootkey.connector.fatal`, in a later cycle it is logged and retried. The preflight needs TLS 1.2 or newer from the server.
+- **Opting out.** `DB2_SSL=false` connects in plain text. The agent says so in the log at every start: `rootkey.db2.tls_disabled: host=… port=… reason="…"`. Rows and password then cross the network unencrypted and the server is not authenticated. Only `false` switches TLS off; `0`, `no`, `off` and the like are refused. `DB2_SSL_CERT_FILE` together with `DB2_SSL=false` is refused too.
+- A failed verification takes about 5 seconds to be reported by the driver.
+
+Minimal setup, with the CA file mounted as in [`docker-compose.example.yml`](docker-compose.example.yml):
+
+```bash
+DB2_HOST=db.example.com
+DB2_PORT=50001
+DB2_SSL_CERT_FILE=/run/secrets/db2_server_cert
+```
+
+And the opt-out, only when the link is already protected some other way:
+
+```bash
+DB2_PORT=50000
+DB2_SSL=false
+```
+
+Server side, in Db2 terms: a key database with the server certificate, `SSL_SVR_KEYDB`, `SSL_SVR_STASH`, `SSL_SVR_LABEL`, `SSL_SVCENAME`, and `DB2COMM=SSL` (or `SSL,TCPIP`). That is IBM's procedure; follow IBM's documentation for your version.
+
+**What was verified** (Db2 12.1.6 LUW, Linux x86_64, community container; CLI driver from `ibm_db` 4.1.1; test certificates made with `openssl`): a verified handshake (TLS 1.2, ECDHE-RSA-AES256-GCM-SHA384), by host name and by IP address; a refusal when the CA is not the one that signed the certificate (driver code 414), when no certificate file is given and the CA is private, when the server certificate names another host or the client dialled an address the certificate does not carry (`SQL20576N`, reason 1), and when the server presents a self-signed certificate and the client has only the CA; success when `DB2_SSL_CERT_FILE` is that self-signed certificate; `SSLClientHostnameValidation=OFF` accepts a wrong name (so the agent never sets it); a recording proxy shows a row value in clear text with `DB2_SSL=false` and not with TLS, and the user name does not appear either; a plain-text logon to the TLS port fails in seconds; the preflight refuses a plain port in 10 seconds, and the built agent (`node dist/main.js`) did exactly that with the defaults against port 50000, reached the catalog over TLS on 50001, and printed `rootkey.db2.tls_disabled` with `DB2_SSL=false`. These are in the integration tests (`DB2_TEST_TLS_PORT`, `DB2_TEST_TLS_CA`) except the self-signed and wrong-name-on-the-server cases, which were run by hand.
 
 ## Setup
 
 1. **Create the database user.** Create the operating-system account, then edit the user name and table list in [`sql/create-connector-user.sql`](sql/create-connector-user.sql) and run it as a user with `SECADM` or `DBADM`.
 2. **Create one connector per table** in the ROOTKey dashboard and copy each Connector API Key.
-3. **Configure and start the agent:**
+3. **Configure and start the agent** (TLS is on by default: put the CA of the Db2 server certificate in `secrets/db2_server_cert.pem` and set `DB2_PORT` to the TLS port; to run without TLS see [TLS](#tls)):
 
 ```bash
 cp .env.example .env
@@ -207,6 +237,10 @@ printf '%s' 'the-database-password' > secrets/db2_password
 ```
 
 ```bash
+cp ca.pem secrets/db2_server_cert.pem
+```
+
+```bash
 chmod 644 secrets/*
 ```
 
@@ -223,12 +257,12 @@ The build downloads IBM's CLI driver, so the build host needs outbound access to
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `DB2_HOST` | yes | — | Host name of the server. |
-| `DB2_PORT` | no | `50000` | |
+| `DB2_PORT` | no | `50000` | The port the agent connects to. With TLS on (the default) it must be the server's **TLS** listener (`SSL_SVCENAME`); Db2's plain-text port is usually 50000 and is refused at start. |
 | `DB2_DATABASE` | yes | — | The database that holds the tables (on z/OS, the location name). One agent serves one database. |
 | `DB2_USER` | yes | — | The connector's database user. |
 | `DB2_PASSWORD` / `DB2_PASSWORD_FILE` | yes | — | Its password, or the path of a file containing it. No `;` in it. |
-| `DB2_SSL` | no | `false` | **Off by default: unless you set it to `true`, the rows and the password travel unencrypted.** `true` connects over TLS. The port must be one that listens for TLS; a plain port makes the logon hang and the agent end (see Reliability). A real TLS handshake with a Db2 server has not been verified (see below). |
-| `DB2_SSL_CERT_FILE` | no | — | PEM file of the server's certificate, used to verify it. Needs `DB2_SSL=true`; the agent refuses to start if the file is missing, unreadable or not a PEM certificate. |
+| `DB2_SSL` | no | `true` | **TLS is on by default.** The agent connects with `SECURITY=SSL`, the driver verifies the server certificate and that it names `DB2_HOST`, and there is no fall back to plain text. `false` is the only way to switch it off (`0`, `no`, `off` are refused as typos): the rows and the password then travel unencrypted, and `rootkey.db2.tls_disabled` is logged at every start. See [TLS](#tls). |
+| `DB2_SSL_CERT_FILE` | no | — | PEM file the server certificate is verified with: the certificate authority that signed it, or the server certificate itself if it is self-signed. Without it only the driver's own default trust applies (a private CA is then refused, tested). The agent refuses to start if the file is missing, unreadable, not a PEM certificate or has `;` in its path, and if `DB2_SSL=false` is set with it. |
 | `DB2_PLATFORM` | no | `auto` | `auto`, `LUW`, `ZOS` or `IBMI`. See [Limitations](#limitations--read-before-deploying). |
 | `DB2_TABLES` | yes | — | Tables to protect, each with its Connector API Key — see below. |
 | `ROOTKEY_API_KEY` / `ROOTKEY_API_KEY_FILE` | no | — | Key for a table that names none of its own. Only usable when that leaves no two tables with the same key — in practice, with a single table. |
@@ -343,7 +377,7 @@ These were found by running the agent against a real server, and each has a test
 - **Large objects are guarded in the SQL**, because Db2's `HEX()` is documented as limited to 16 KB (not tried beyond that), and a long `CLOB` must not be read whole before it is known to be within the API's limit.
 - **A `ROW CHANGE TIMESTAMP` column added to an existing table reads `0001-01-01`** for the rows already there.
 - **IBM's driver library is not in the base image's search path, and `libxml2` is missing from `node:22-bookworm-slim`**: `require("ibm_db")` fails with `libdb2.so.1: cannot open shared object file`, which names the wrong file. The `Dockerfile` installs `libxml2` and sets `LD_LIBRARY_PATH`.
-- **A TLS logon to a plain port never returns.** See Reliability.
+- **A TLS logon to a plain port never returns** (IBM's driver). The agent's preflight catches it in 10 seconds first. See [TLS](#tls).
 - **An untyped `HEXTORAW(?)` is described by the driver as a short string**, and a key of 500 bytes fails with `CLI0109E`; the agent casts the parameter to its exact length.
 - **`LOCATE(…, OCTETS)` is refused on a column declared in `CODEUNITS32`** (`SQL20289N`), and `LONG VARCHAR` / `LONG VARGRAPHIC` cannot be cast to the largest `VARCHAR` / `VARGRAPHIC` (`SQL0604N`): the agent probes for U+FFFD without a string unit and guards the long types as large objects.
 - **The driver's text is not the stored value** for a NUL or for bytes that are not UTF-8 — see "NUL and invalid bytes" under [Keys](#keys).
@@ -398,7 +432,7 @@ If nothing arrives:
 4. **`no SELECT privilege`** — a grant of `create-connector-user.sql` is missing. `SQL1060N` at logon — the user lacks `CONNECT` (and PUBLIC holds none: Db2 grants `CONNECT` to PUBLIC by default, so on a default database the grant changes nothing).
 5. **`SQL30082N`** — wrong user or password. **`SQL1598N`** — a DB2 Connect licence is missing (z/OS, i).
 6. **`The Db2 client is not converting text as UTF-8`** — something overrides the client code page.
-7. **The agent ends right after `the Db2 logon did not finish`** — the server does not answer: for `DB2_SSL=true`, check that `DB2_PORT` is the TLS port.
+7. **`did not complete a TLS handshake` at start** — TLS is on (the default) and `DB2_PORT` is a plain-text port. Use the server's TLS port (`SSL_SVCENAME`), or set `DB2_SSL=false` if the link really is unencrypted and you accept that. **`the TLS connection was refused: … not signed by a certificate authority`** — set `DB2_SSL_CERT_FILE` to the CA that signed the server certificate (or to the certificate itself). **`… does not name "<host>"`** — the certificate's subject alternative names must include `DB2_HOST` exactly as written (name or IP). **The agent ends right after `the Db2 logon did not finish`** — the server accepts the connection and does not answer.
 8. **`… has no Connector API Key` / `… use the same Connector API Key`** — every table needs its own connector; see [Configuration](#configuration).
 
 ## What was verified, and what was not
@@ -407,7 +441,7 @@ If nothing arrives:
 
 Run against a real **Db2 v12.1.6.0** server — IBM's community container (`icr.io/db2_community/db2:latest`, Linux x86_64, database in UTF-8) — and a stand-in for the ROOTKey endpoint that enforces the wire contract (1–100 records per request, `x-api-key`, upserts with key/hash/scn/data, deletes with key/scn, `scn` at most 40 characters, one status per record: `created`, `versioned`, `unchanged`, `deleted`, `not_found`, refusing a request with a bad record with 400 and applying none of it).
 
-**Tests:** `npm test` in [`agent/`](agent/) without a Db2 server (what CI runs): **323 passed, 65 skipped, 0 failed** (the 65 are the 64 integration tests and the read-side benchmark, skipped with their reason in the suite name). Coverage of the code that is not the I/O wrapper: 99.1 % of statements, 97.5 % of branches. With the container (`npx jest --forceExit --testTimeout=30000`, see [Development](#development)): **387 passed, 1 skipped (the benchmark), 0 failed**, in 13 suites: 323 unit tests (config, catalog adapters against fixtures, key and value rules, the character guards, state store, retry, pacing, scan and `rowchange` capture, the whole agent against the stand-in endpoint over real HTTP including 400 and 413 splitting) and 64 integration tests against Db2 12.1.6.
+**Tests:** `npm test` in [`agent/`](agent/) without a Db2 server (what CI runs): **347 passed, 73 skipped, 0 failed** (the 73 are the 72 integration tests, 8 of them the TLS tests, and the read-side benchmark, skipped with their reason in the suite name). Coverage of the code that is not the I/O wrapper: 99.2 % of statements, 96.9 % of branches. With the container (`npx jest --forceExit --testTimeout=30000`, see [Development](#development)): **419 passed, 1 skipped (the benchmark), 0 failed**, in 15 suites (with a TLS listener, see [Development](#development)): 347 unit tests (config, catalog adapters against fixtures, key and value rules, the character guards, state store, retry, pacing, scan and `rowchange` capture, the whole agent against the stand-in endpoint over real HTTP including 400 and 413 splitting) and 72 integration tests against Db2 12.1.6.
 
 After the first version of this connector an independent reviewer reproduced defects with their own tests against the same container (wrong deletes after a key containing a NUL, an endless scan over keys that are not UTF-8, values cut at a NUL, keys that collide, a refused update that turned into a delete, rows re-reported every cycle). Each is now a test of its own, written to fail first: run against the code before the fix, 7 of the 8 new integration tests failed (the eighth, a regression guard for multi-byte keys, passed before and after); and the reviewer's reproductions now end as they should (no row deleted that exists, no endless scan, no collision). Fixing them found three more defects that the new tests caught: an untyped `HEXTORAW(?)` is described by the driver as a short string and refuses a key of 500 bytes (`CLI0109E`), `LOCATE(…, OCTETS)` is refused for a column declared in `CODEUNITS32` (`SQL20289N`), and `LONG VARCHAR` / `LONG VARGRAPHIC` cannot be cast to the largest `VARCHAR` / `VARGRAPHIC` (`SQL0604N`).
 
@@ -420,7 +454,7 @@ What the integration tests covered:
 - **`rowchange`:** with a timestamp column — first full read, then only changed rows, delete only at the periodic full read, a read with a `since` that selects by the column on the server; without one — refused, naming the way out; a column added later; the write-time-not-commit-time test with two connections.
 - **Platform:** `auto` selects LUW from the server's own product string (`DB2/LINUXX8664`); `LUW`; `ZOS` honoured when asked for (and then failing at the catalog, with the warning); `IBMI` refused at startup; `auto` refusing a non-LUW product string and the z/OS adapter are covered against fixtures.
 - **The least-privilege user:** as an operating-system user with exactly the two grants of the script — it cannot connect without `CONNECT` (`SQL1060N`; this step is only checked where PUBLIC has no `CONNECT`, which is not Db2's default), reads the granted table in both modes, and a table it was not granted is reported as "no SELECT privilege". The script itself was run through `db2 -tvf`.
-- **Connection:** a wrong password is refused; the session name is visible to the server; a TLS logon to a plain port never returns, and the agent's deadline turns it into an error.
+- **Connection:** a wrong password is refused; the session name is visible to the server; a TLS logon to a plain port is refused by the preflight in seconds, and without the preflight the driver never returns and the agent's deadline turns it into an error. TLS against a real TLS listener is listed under [TLS](#tls).
 - **The Docker image** (`agent/Dockerfile`) was built and run: as uid 1000, with a read-only filesystem, no capabilities, `no-new-privileges`, secrets read from files, a state volume that survived a restart (second run sent nothing, a changed row sent once), TLS to a (self-signed) API with a custom CA, and non-ASCII text intact even with a wrong `DB2CODEPAGE` in the environment; `DB2_PLATFORM=IBMI` refused, `ZOS` warned. **Not proven:** the `apt-get install libxml2` line in the Dockerfile — the machine that built the image could not reach Debian's package servers, so a stand-in `libxml2.so.2` was used to prove that this library is the only thing the base image lacked (without it `ibm_db` does not load; with it, the agent connected, scanned and delivered). Build it in your environment and check.
 
 **Read-side measurement — not end-to-end throughput.** A scan of a table of **1,000,000 rows** (6 columns: `INTEGER` key, two `VARCHAR`, `CHAR(8)`, `DECIMAL(12,2)`, `TIMESTAMP(6)`), page size 1,000, with `RUNSTATS` collected, one connection, the Db2 container on the *same host* as the agent, a 4-vCPU x86_64 virtual machine with 15 GB of memory, Node 22:
@@ -440,7 +474,7 @@ These are the **read side only**, with an API that accepts everything instantly;
 - **Db2 for z/OS.** The adapter reads `SYSIBM.SYSTABLES` and `SYSIBM.SYSCOLUMNS` only (the primary key comes from the `KEYSEQ` column of `SYSCOLUMNS`; `SYSINDEXES` and `SYSKEYS` are not read) and was written from IBM's documentation and unit-tested against fixtures. It has never talked to a mainframe: the product string the driver reports, the catalog column names, EBCDIC code pages, and the DB2 Connect licence path are all untested. It never starts without `DB2_PLATFORM=ZOS`, and has no `rowchange`.
 - **Db2 for i.** Not supported.
 - **The older server images.** I tried to pull an older community image to check the current driver against an older server; the machine could not reach the registry in that session, so this was **not done**.
-- **A successful TLS handshake with the database.** What was run: the configuration is validated (certificate file present, readable, a PEM certificate; refused without `DB2_SSL=true`), the connection string carries `SECURITY=SSL;SSLServerCertificate=<file>`, and a TLS logon to a plain port was observed. I tried to enable TLS on a second community container to complete a handshake; IBM's key-database tool in the image could not start (its ICU libraries are missing) and I stopped there. Whether the agent verifies a real server certificate, and what a wrong certificate does, is therefore unproven.
+- **TLS beyond the one setup tried.** Verified (details under [TLS](#tls)): a handshake with a CA-signed certificate, TLS 1.2, Db2 12.1.6 with the CLI driver the agent installs; refusals for an unknown CA, a certificate for another host name and a self-signed certificate; the encrypted wire. Not verified: TLS 1.3, a certificate signed by a public CA without `DB2_SSL_CERT_FILE`, certificate chains with intermediates, a server that requires a client certificate, older drivers (whether `SSLClientHostnameValidation` exists in an old pinned CLI driver was not checked), Db2 for z/OS (AT-TLS), mutual TLS, the Docker image's `ca-certificates`.
 - **A database that is not UTF-8** (the conversion to the client's UTF-8 is done by Db2, and was not exercised).
 - **The `rowchange` caveats** listed above: a clock change, `LOAD`/`IMPORT`/restore, a standby, a transaction held open for more than five minutes.
 - **A database with `CUR_COMMIT` disabled, with RCAC or LBAC, or with the catalog restricted** (`RESTRICTIVE`).
@@ -459,7 +493,7 @@ The unit tests replace the database and the API with in-memory stand-ins (`agent
 To run the integration tests, point them at a Db2 server (the tests create a schema of their own and drop it; the user needs `DBADM`):
 
 ```bash
-docker run -d --name db2test --privileged -p 50000:50000 \
+docker run -d --name db2test --privileged -p 50000:50000 -p 50001:50001 \
   -e LICENSE=accept -e DB2INSTANCE=db2inst1 -e DB2INST1_PASSWORD=… -e DBNAME=testdb \
   icr.io/db2_community/db2:latest
 ```
@@ -469,6 +503,8 @@ cd agent
 DB2_TEST_PASSWORD_FILE=/path/to/file-with-the-password \
   npx jest src/integration.test.ts --forceExit --testTimeout=30000
 ```
+
+For the TLS tests the server needs a TLS listener. How the test server was set up: a CA and a server certificate with `openssl` (subject alternative names `localhost` and `127.0.0.1`), packed as PKCS#12; then, as the instance owner, `db2 update dbm cfg using SSL_SVR_KEYDB <file>.p12 SSL_SVR_LABEL <label> SSL_SVCENAME 50001 SSL_VERSIONS TLSV12 SSL_SVR_STASH <file>.sth`, `db2set DB2COMM=SSL,TCPIP`, `db2stop force`, `db2start`. The community image's `gsk9certutil` cannot start (its ICU libraries have other names), so the stash file was written by hand: the PKCS#12 password XOR 0xF5 per byte, then a 0xF5 byte, padded with zeros to 129 bytes. That layout is an observation that worked on 12.1.6, not something IBM documents; a real deployment should create its key database and stash with IBM's tools. (Changing `SSL_SVR_KEYDB` to a second file failed to set up SSL; replacing the content of the configured file and restarting worked.) Then `DB2_TEST_TLS_PORT=50001`, `DB2_TEST_TLS_CA=<ca.pem>`, and optionally `DB2_TEST_TLS_WRONG_HOST=127.0.0.2` (an address of the same server that the certificate does not name). Without them the TLS tests skip with their reason.
 
 (`--forceExit` because the logon-deadline test leaves a blocked driver thread behind.) Other variables: `DB2_TEST_HOST`, `DB2_TEST_PORT`, `DB2_TEST_DATABASE`, `DB2_TEST_USER`; `DB2_TEST_RESTRICTED_USER` and `DB2_TEST_RESTRICTED_PASSWORD` for the least-privilege test (an operating-system account with no grants). The read-side benchmark: `DB2_TEST_BENCH_ROWS=1000000 npx jest src/readbench.test.ts --forceExit --testTimeout=3600000`.
 
