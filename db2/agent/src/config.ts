@@ -107,12 +107,29 @@ function checkIdentifier(value: unknown, what: string): string {
   return value;
 }
 
-function checkColumnList(value: unknown, what: string): string[] | undefined {
+// The ROOTKey API takes at most 32 key columns and identifiers of at most 128
+// characters in `source`: a request beyond them is refused with 400 whatever
+// the records, so the agent would split and dead-letter every batch, every cycle.
+const MAX_KEY_COLUMNS = 32;
+const MAX_LABEL_LENGTH = 128;
+
+function checkColumnList(value: unknown, what: string, max?: number): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error(`DB2_TABLES: ${what} must be a non-empty array of column names`);
   }
+  if (max !== undefined && value.length > max) {
+    throw new Error(`DB2_TABLES: ${what} names ${value.length} columns; the ROOTKey API accepts at most ${max}`);
+  }
   return value.map((c) => checkIdentifier(c, `column in ${what}`));
+}
+
+function databaseLabel(env: Env): string | undefined {
+  const label = env.DB2_DATABASE_LABEL?.trim() || undefined;
+  if (label !== undefined && label.length > MAX_LABEL_LENGTH) {
+    throw new Error(`DB2_DATABASE_LABEL is ${label.length} characters long; the ROOTKey API accepts at most ${MAX_LABEL_LENGTH}`);
+  }
+  return label;
 }
 
 // Two accepted forms:
@@ -166,7 +183,7 @@ export function parseTables(
         schema,
         table,
         apiKey,
-        keyColumns: checkColumnList(e.keyColumns, "keyColumns"),
+        keyColumns: checkColumnList(e.keyColumns, "keyColumns", MAX_KEY_COLUMNS),
         excludeColumns: checkColumnList(e.excludeColumns, "excludeColumns"),
       };
     });
@@ -312,7 +329,7 @@ export function loadConfig(env: Env = process.env): Config {
     rootkeyRecordsPath: recordsPath,
     captureMode,
     db2,
-    databaseLabel: env.DB2_DATABASE_LABEL?.trim() || undefined,
+    databaseLabel: databaseLabel(env),
     tables: parseTables(requireEnv(env, "DB2_TABLES"), readSecret(env, "ROOTKEY_API_KEY", false)),
     pollIntervalSeconds: intEnv(env, "POLL_INTERVAL_SECONDS", captureMode === "rowchange" ? 60 : 300, 5, 86_400),
     // rowchange mode finds deletes only by a full read, so it defaults to

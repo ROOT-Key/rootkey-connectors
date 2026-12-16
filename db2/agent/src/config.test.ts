@@ -87,8 +87,14 @@ describe("parseTables", () => {
     ['[{"schema":"s","table":"t","apiKey":" "}]', "empty API key"],
     ["s.t,s.t", "twice"],
     [`s.${"x".repeat(129)}`, "is not valid in the SCHEMA.TABLE form"],
+    [JSON.stringify([{ schema: "s", table: "t", keyColumns: Array.from({ length: 33 }, (_, i) => `c${i}`) }]), "names 33 columns; the ROOTKey API accepts at most 32"],
   ])("rejects %s", (raw, message) => {
     expect(() => parseTables(raw, "k")).toThrow(message);
+  });
+
+  it("accepts exactly 32 key columns", () => {
+    const raw = JSON.stringify([{ schema: "s", table: "t", keyColumns: Array.from({ length: 32 }, (_, i) => `c${i}`) }]);
+    expect(parseTables(raw, "k")[0].keyColumns).toHaveLength(32);
   });
 
   it("rejects a table left without a key", () => {
@@ -122,6 +128,12 @@ describe("loadConfig", () => {
       scanMaxRowsPerSecond: 0,
       stateDir: "/var/lib/rootkey-db2",
     });
+  });
+
+  it("accepts a database label of 128 characters and refuses one of 129 (the API refuses source.database beyond 128)", () => {
+    expect(loadConfig({ ...BASE, DB2_DATABASE_LABEL: "x".repeat(128) }).databaseLabel).toHaveLength(128);
+    expect(() => loadConfig({ ...BASE, DB2_DATABASE_LABEL: "x".repeat(129) })).toThrow("DB2_DATABASE_LABEL is 129 characters long");
+    expect(loadConfig({ ...BASE, DB2_DATABASE_LABEL: "   " }).databaseLabel).toBeUndefined();
   });
 
   it("reads overrides and strips the trailing slash of the API URL", () => {
