@@ -149,10 +149,10 @@ export async function openTableSession(
     );
   };
 
-  // The API applies a batch in order and stops at the first record it refuses.
-  // When it rejects one, split the batch in half and try each half again: the
-  // valid records get through (re-applying the ones that already did is a
-  // no-op) and the search narrows down to the record the API will not take.
+  // The API applies a request all or nothing: one record it refuses means none
+  // of the request is applied. When it rejects one, split the batch in half and
+  // try each half again: the valid records get through and the search narrows
+  // down to the record the API will not take.
   const send = async (records: WireRecord[]): Promise<void> => {
     try {
       await retryWithBackoff(() => post(table.apiKey, source, records), opts.retry);

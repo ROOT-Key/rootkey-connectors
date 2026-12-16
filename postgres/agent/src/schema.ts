@@ -385,8 +385,8 @@ export function hashData(data: Record<string, Value>): string {
 
 // A single-column key is sent as its plain value ("1042"); a composite key as
 // a JSON array, which is unambiguous where a joined string ("A-1" + "2" vs
-// "A" + "1-2") would not be. ROOTKey versions a record by the hash of this
-// string, so its form is part of the contract.
+// "A" + "1-2") would not be. ROOTKey identifies a record by the hash of its key
+// (this string), so its form is part of the contract.
 function encodeKey(values: Value[]): string {
   return values.length === 1 && values[0] !== null ? String(values[0]) : JSON.stringify(values);
 }
