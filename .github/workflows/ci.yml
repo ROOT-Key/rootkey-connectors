@@ -5,6 +5,14 @@ on:
     branches: [main, development]
   pull_request:
 
+# A new commit on a branch or pull request cancels the run still in flight for
+# the same ref, so superseded runs do not use up Actions minutes. This workflow
+# only typechecks, tests and builds: nothing here deploys or publishes, so
+# cancelling a run half-way is safe.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   functions:
     name: "${{ matrix.connector.name }} — typecheck / test / build"
