@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import type { TableConfig } from "./config";
 import { PermanentError } from "./errors";
 import type { SourceDb } from "./db2";
@@ -12,6 +13,7 @@ import {
   MAX_STRING_BYTES,
   oversizedValue,
   pageCursor,
+  sameCursor,
   ScanPlan,
   SourceRecord,
   WireRecord,
@@ -77,6 +79,17 @@ export function sourceId(database: string, table: TableConfig): string {
   return JSON.stringify([database, table.schema, table.table]);
 }
 
+/**
+ * How a key is named in a log line or the dead-letter file: a prefix of its
+ * SHA-256 and its length. A key is often personal data (an e-mail address, a
+ * tax number), and neither place needs it. To find the row, hash the key you
+ * suspect: `printf %s KEY | sha256sum | cut -c1-16`.
+ */
+export function keyRef(key: string): { keyHash: string; keyLength: number } {
+  const digest = crypto.createHash("sha256").update(key, "utf-8").digest("hex");
+  return { keyHash: `sha256:${digest.slice(0, 16)}`, keyLength: key.length };
+}
+
 export function fullScanDue(state: TableState, opts: SyncOptions): boolean {
   return (
     opts.fullScanIntervalMs > 0 &&
@@ -140,10 +153,11 @@ export async function openTableSession(
   let writeGeneration = store.getTable(id).scanGeneration;
 
   const deadLetter = (record: WireRecord, reason: string): void => {
+    const ref = keyRef(record.key);
     store.appendDeadLetter({
       timestamp: new Date(opts.now()).toISOString(),
       source: name,
-      key: record.key,
+      ...ref,
       operation: record.operation,
       hash: record.operation === "upsert" ? record.hash : undefined,
       scn: record.scn,
@@ -152,7 +166,7 @@ export async function openTableSession(
     stats.deadLettered++;
     log.error(
       `${EVENT_DEAD_LETTER}: table=${name} operation=${record.operation} ` +
-        `key=${JSON.stringify(record.key)} reason="${reason}"`,
+        `key_hash=${ref.keyHash} key_length=${ref.keyLength} reason="${reason}"`,
     );
   };
 
@@ -170,6 +184,10 @@ export async function openTableSession(
         // Not stored as delivered, so it is offered again whenever the row is
         // next read — it recovers by itself once the cause is fixed.
         deadLetter(records[0], err.message);
+        // The row still exists in Db2. Without this stamp a full scan would
+        // take a row whose update the API refused for a row that is gone and
+        // delete its record.
+        if (records[0].operation === "upsert") store.markSeen(id, [records[0].key], writeGeneration);
         return;
       }
       const middle = Math.ceil(records.length / 2);
@@ -219,9 +237,21 @@ export async function openTableSession(
     plan,
     stats,
 
-    async offer({ record, problem }: DecodedRow, generation?: number): Promise<void> {
+    async offer({ record, problem, keyProblem }: DecodedRow, generation?: number): Promise<void> {
       stats.scanned++;
       if (generation !== undefined) writeGeneration = generation;
+
+      // A row with no usable key can never be delivered and has no key to be
+      // stamped under (a stand-in must never touch another row's state). It is
+      // reported once, not on every cycle.
+      if (keyProblem !== undefined) {
+        const rowId = crypto.createHash("sha256").update(record.key, "utf-8").digest("hex");
+        if (!store.isRefused(id, rowId)) {
+          deadLetter(record, `${keyProblem}; the row cannot be delivered (reported once)`);
+          store.addRefused(id, rowId);
+        }
+        return;
+      }
 
       // A row whose value could not be read faithfully is never hashed or sent.
       // It still exists in Db2, so it is stamped as seen: a row ROOTKey holds an
@@ -310,7 +340,18 @@ export async function readTable(
     const rows = await db.scanPage(plan, { after, since: read.since, limit: pageRows });
     for (const row of rows) await session.offer(decodeRow(plan, row, read.scn), read.generation);
     if (rows.length < pageRows) break;
-    after = pageCursor(plan, rows[rows.length - 1]);
+    const next = pageCursor(plan, rows[rows.length - 1]);
+    // A page that ends where the previous one did would be read again without
+    // end, and every table behind it would never be reached. It cannot happen
+    // when keys are unique and compare the way they are read; if it does, fail
+    // the table loudly instead.
+    if (sameCursor(after, next)) {
+      throw new Error(
+        `${session.name}: reading made no progress (a page ended at the same key as the one before). ` +
+          `Check that the key columns identify a row uniquely; the table was not compared.`,
+      );
+    }
+    after = next;
     await pacer.after(rows.length);
   }
   await session.flush();

@@ -30,6 +30,16 @@ function compareText(a: string, b: string): number {
   return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
 
+// A character value as the driver would hand it over: a Buffer stands for
+// stored bytes that are not UTF-8 (they arrive as U+FFFD).
+function textOf(v: Cell | undefined): string {
+  return Buffer.isBuffer(v) ? v.toString("utf-8") : String(v);
+}
+
+function bytesOf(v: Cell | undefined): Buffer {
+  return Buffer.isBuffer(v) ? v : Buffer.from(String(v), "utf-8");
+}
+
 export class FakeTable {
   meta: TableMeta;
   rows = new Map<string, FakeRow>();
@@ -39,7 +49,7 @@ export class FakeTable {
   }
 
   private keyOf(values: RowValues, keyColumns: string[] = this.meta.primaryKey): string[] {
-    return keyColumns.map((k) => String(values[k]).replace(/ +$/, ""));
+    return keyColumns.map((k) => textOf(values[k]).replace(/ +$/, ""));
   }
 
   put(values: RowValues, changedAt = "2026-01-01 00:00:00.000000"): this {
@@ -60,10 +70,12 @@ export class FakeTable {
       }
       return 0;
     };
+    // The cursor of a CHAR or VARCHAR key is the hex of its bytes.
+    const after = request.after?.map((v, i) => (plan.keys[i].hexCursor ? Buffer.from(v, "hex").toString("utf-8") : v));
     return [...this.rows.values()]
       .filter((r) => request.since === undefined || r.changedAt >= request.since)
       .map((r) => ({ r, key: this.keyOf(r.values, plan.keyColumns) }))
-      .filter(({ key }) => request.after === undefined || compare(key, request.after) > 0)
+      .filter(({ key }) => after === undefined || compare(key, after) > 0)
       .sort((a, b) => compare(a.key, b.key))
       .slice(0, request.limit)
       .map(({ r }) => {
@@ -71,11 +83,30 @@ export class FakeTable {
         for (const col of plan.columns) {
           const v = r.values[col.name] ?? null;
           if (col.cells.length === 1) cells.push(v);
-          else if (v === null) cells.push(null, "0");
+          else if (col.cells.length >= 3) {
+            // A CHAR, VARCHAR or GRAPHIC column: the value, then what the
+            // database says about it (characters, bytes, genuine U+FFFD).
+            if (v === null) cells.push(null, null, null, ...(col.cells.length === 4 ? ["0"] : []));
+            else {
+              const text = textOf(v);
+              const bytes = bytesOf(v);
+              const graphic = col.cells.length === 3;
+              const chars = Buffer.isBuffer(v) ? 0 : Array.from(text).length;
+              cells.push(
+                text,
+                String(chars),
+                String(graphic ? Buffer.byteLength(text, "utf16le") : bytes.length),
+                ...(graphic ? [] : [bytes.includes(Buffer.from([0xef, 0xbf, 0xbd])) ? "1" : "0"]),
+              );
+            }
+          } else if (v === null) cells.push(null, "0");
           else if (Buffer.isBuffer(v)) cells.push(v, String(v.length));
           else cells.push(v, String(Array.from(v).length));
         }
-        for (const k of plan.keyColumns) cells.push(String(r.values[k]));
+        plan.keys.forEach((k, i) => {
+          const v = r.values[plan.keyColumns[i]];
+          cells.push(k.hexCursor ? bytesOf(v).toString("hex").toUpperCase() : String(v));
+        });
         return cells;
       });
   }
@@ -243,18 +274,28 @@ export async function startFakeRootkey(): Promise<FakeRootkey> {
       for (const f of ["database", "schema", "table"] as const) {
         if (typeof source[f] !== "string" || source[f] === "") return bad(`source.${f} missing`);
       }
+      // The API's limits (ms-b-auth, IngestConnectorRecordsController): identifiers 1-128 characters, 1-32 key columns.
+      for (const f of ["database", "schema", "table"] as const) {
+        if (source[f].length > 128) return bad(`source.${f} is longer than 128 characters`);
+      }
       if (!Array.isArray(source.keyColumns) || source.keyColumns.length === 0) return bad("source.keyColumns missing");
+      if (source.keyColumns.length > 32) return bad("source.keyColumns has more than 32 entries");
+      if (source.keyColumns.some((c) => typeof c !== "string" || c.length < 1 || c.length > 128)) return bad("source.keyColumns entry is not 1-128 characters");
       if (!Array.isArray(records) || records.length < 1 || records.length > 100) {
         return bad(`${Array.isArray(records) ? records.length : "no"} records, must be 1-100`);
       }
       for (const r of records) {
+        // The API's per-record rules (IngestConnectorRecords.findInvalid): a key of 1-4096 characters without a NUL, and no NUL in a value.
         if (typeof r.key !== "string" || r.key === "") return bad("record without a key");
+        if (r.key.length > 4096) return bad("key is longer than 4096 characters");
+        if (r.key.includes("\u0000")) return bad("key contains a NUL character");
         if (typeof r.scn !== "string" || r.scn.length > 40) return bad(`bad scn ${JSON.stringify(r.scn)}`);
         if (r.operation === "upsert") {
           if (typeof r.hash !== "string" || !r.hash.startsWith("sha256:")) return bad("upsert without a sha256 hash");
           if (typeof r.data !== "object" || r.data === null || Array.isArray(r.data)) return bad("upsert without data");
           for (const [k, v] of Object.entries(r.data)) {
             if (v !== null && typeof v === "object") return bad(`data.${k} is not a flat value`);
+            if (typeof v === "string" && v.includes("\u0000")) return bad(`data.${k} contains a NUL character`);
           }
         } else if (r.operation === "delete") {
           if ("data" in r || "hash" in r) return bad("delete carries data or hash");

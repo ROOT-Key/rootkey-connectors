@@ -5,6 +5,7 @@ import type { Config } from "./config";
 import { runCycle } from "./index";
 import { postRecords } from "./rootkey";
 import { StateStore } from "./state";
+import { keyRef } from "./sync";
 import { column, fakeDb, FakeDb, FakeRootkey, FakeTable, quietLog, startFakeRootkey } from "./testkit";
 
 // The whole agent (cycle, capture, sync, batching, retry, the real HTTP client)
@@ -120,8 +121,12 @@ describe("agent against a ROOTKey API that checks the wire contract", () => {
     const sizes = server.calls.map((c) => `${c.body.records.length}:${c.httpStatus}`);
     expect(sizes[0]).toBe("5:400");
     expect(sizes).toContain("1:400");
-    expect(out.lines.some((l) => l.includes('rootkey.record.dead_letter: table=SHOP.ORDERS operation=upsert key="3"'))).toBe(true);
-    expect(fs.readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8")).toContain('"key":"3"');
+    const ref = keyRef("3");
+    expect(out.lines.some((l) => l.includes(`rootkey.record.dead_letter: table=SHOP.ORDERS operation=upsert key_hash=${ref.keyHash} key_length=1`))).toBe(true);
+    const letter = fs.readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8");
+    expect(JSON.parse(letter.trim().split("\n")[0])).toMatchObject({ keyHash: ref.keyHash, keyLength: 1 });
+    // The key itself is in neither the log nor the file.
+    expect(letter).not.toContain('"key"');
 
     // The bad record is offered again later, and delivered once the API accepts it.
     server.reject.clear();

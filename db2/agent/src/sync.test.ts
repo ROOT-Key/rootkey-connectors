@@ -10,6 +10,7 @@ import {
   EVENT_MASS_DELETE,
   fullScan,
   fullScanDue,
+  keyRef,
   openTableSession,
   sourceId,
   SyncOptions,
@@ -193,7 +194,7 @@ describe("full scan", () => {
     );
     const d = deps();
     // What the planned SELECT returns: ID, V (the others are left out), then the key.
-    d.db.scanPage = async () => [["1", "a", "1"]];
+    d.db.scanPage = async () => [["1", "a", "1", "1", "0", "1"]];
     await syncTable(d, TABLE, opts());
     await syncTable(d, TABLE, opts());
     expect(out.lines.filter((l) => l.includes("column_"))).toEqual([
@@ -309,11 +310,14 @@ describe("delivery", () => {
     const stats = await sync();
     expect(stats).toMatchObject({ sent: 2, deadLettered: 1 });
     expect(api.live("rk_conn_orders")).toEqual(["1", "3"]);
-    expect(out.lines).toContain(`${EVENT_DEAD_LETTER}: table=SHOP.ORDERS operation=upsert key="2" reason="400 records[1] bad"`);
+    const ref = keyRef("2");
+    expect(out.lines).toContain(
+      `${EVENT_DEAD_LETTER}: table=SHOP.ORDERS operation=upsert key_hash=${ref.keyHash} key_length=1 reason="400 records[1] bad"`,
+    );
     const letters = fs.readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8").trim().split("\n");
     expect(JSON.parse(letters[0])).toMatchObject({
       source: "SHOP.ORDERS",
-      key: "2",
+      ...ref,
       operation: "upsert",
       scn: "2026-07-01 12:00:00.000000",
     });
@@ -407,7 +411,7 @@ describe("delivery", () => {
   it("flushes queued rows before deletes", async () => {
     const session = await openTableSession(deps(), TABLE, opts());
     const plan = session.plan;
-    await session.offer(decodeRow(plan, ["7", "x", "7"], "s"));
+    await session.offer(decodeRow(plan, ["7", "x", "1", "1", "0", "7"], "s"));
     await session.sendDeletes([{ key: "7", scn: "t" }]);
     expect(api.sent().map((r) => r.operation)).toEqual(["upsert", "delete"]);
   });

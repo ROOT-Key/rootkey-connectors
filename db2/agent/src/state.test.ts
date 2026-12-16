@@ -88,17 +88,29 @@ describe("StateStore", () => {
     const entry = {
       timestamp: "2026-01-01T00:00:00.000Z",
       source: "s.t",
-      key: "1",
+      keyHash: "sha256:0123456789abcdef",
+      keyLength: 1,
       operation: "upsert",
       hash: "sha256:x",
       scn: "0/1",
       reason: "too big",
     };
     store.appendDeadLetter(entry);
-    store.appendDeadLetter({ ...entry, key: "2" });
+    store.appendDeadLetter({ ...entry, keyLength: 2 });
     const file = path.join(dir, "nested", "state", "dead-letter.jsonl");
     const lines = fs.readFileSync(file, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines).toEqual([entry, { ...entry, key: "2" }]);
+    expect(lines).toEqual([entry, { ...entry, keyLength: 2 }]);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("remembers rows with no usable key, per source, across a restart", () => {
+    expect(store.isRefused("s1", "abc")).toBe(false);
+    store.addRefused("s1", "abc");
+    store.addRefused("s1", "abc");
+    expect(store.isRefused("s1", "abc")).toBe(true);
+    expect(store.isRefused("s2", "abc")).toBe(false);
+    store.close();
+    store = new StateStore(path.join(dir, "nested", "state"));
+    expect(store.isRefused("s1", "abc")).toBe(true);
   });
 });

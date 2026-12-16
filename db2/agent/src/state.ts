@@ -23,7 +23,10 @@ export interface TableState {
 export interface DeadLetter {
   timestamp: string;
   source: string;
-  key: string;
+  // Never the key itself, which can be personal data: a prefix of its SHA-256
+  // ("sha256:" + 16 hex digits) and its length in characters. See README.
+  keyHash: string;
+  keyLength: number;
   operation: string;
   hash?: string;
   scn: string;
@@ -56,6 +59,8 @@ export class StateStore {
   private readonly countLiveStmt: StatementSync;
   private readonly countUnseenStmt: StatementSync;
   private readonly listUnseenStmt: StatementSync;
+  private readonly isRefusedStmt: StatementSync;
+  private readonly addRefusedStmt: StatementSync;
 
   constructor(stateDir: string) {
     // 0700: the state holds the primary-key values of every protected row.
@@ -80,7 +85,17 @@ export class StateStore {
         deleted    INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (source, key)
       ) WITHOUT ROWID;
+      -- Rows that have no key the API can take (empty, too long, NUL, not
+      -- UTF-8). Remembered by the SHA-256 of what identifies them, so that each
+      -- is dead-lettered once and not on every cycle; never the key itself.
+      CREATE TABLE IF NOT EXISTS refused_rows (
+        source TEXT NOT NULL,
+        id     TEXT NOT NULL,
+        PRIMARY KEY (source, id)
+      ) WITHOUT ROWID;
     `);
+    this.isRefusedStmt = this.db.prepare("SELECT 1 AS x FROM refused_rows WHERE source = ? AND id = ?");
+    this.addRefusedStmt = this.db.prepare("INSERT OR IGNORE INTO refused_rows (source, id) VALUES (?, ?)");
 
     this.getTableStmt = this.db.prepare(
       `SELECT last_full_scan_at, scan_generation, fingerprint, deletes_held, watermark
@@ -214,6 +229,15 @@ export class StateStore {
     return (
       this.listUnseenStmt.all(source, generation, afterKey, limit) as Array<{ key: string }>
     ).map((r) => r.key);
+  }
+
+  // Has a row with no usable key (see refused_rows) been reported before?
+  isRefused(source: string, id: string): boolean {
+    return this.isRefusedStmt.get(source, id) !== undefined;
+  }
+
+  addRefused(source: string, id: string): void {
+    this.addRefusedStmt.run(source, id);
   }
 
   // Deliberately carries no column values: the dead-letter file is plain text

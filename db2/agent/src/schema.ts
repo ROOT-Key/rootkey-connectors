@@ -65,10 +65,16 @@ interface PlannedColumn {
 interface KeyColumn {
   name: string;
   typeName: string;
-  // Expression that renders the key for the paging cursor (same rendering as
-  // the column), and the cast that turns the cursor text back into the type.
+  // Expression that renders the key for the paging cursor, and the expression
+  // that turns the cursor text (one `?`) back into a value of the column's type.
+  // A CHAR or VARCHAR key is carried as the HEX of its bytes, never as the text
+  // the driver decodes: the driver stops a string at its first NUL and turns
+  // bytes that are not UTF-8 into U+FFFD, and a cursor built from either would
+  // start the next page at the wrong place.
   cursorExpr: string;
-  paramCast: string;
+  paramExpr: string;
+  // The cursor cell holds hex, and is also the exact source of the key text.
+  hexCursor: boolean;
 }
 
 // Limits the ROOTKey API applies to one record. A row beyond them can never be
@@ -76,6 +82,15 @@ interface KeyColumn {
 // a bisection of the batch) to be told so.
 export const MAX_COLUMNS = 100;
 export const MAX_STRING_BYTES = 65_536;
+// The longest `key` the API accepts, in JavaScript string length (UTF-16 code
+// units), and the most key columns and the longest identifier it accepts in
+// `source`. See ms-b-auth: IngestConnectorRecords(.Controller).
+export const MAX_KEY_LENGTH = 4_096;
+export const MAX_KEY_COLUMNS = 32;
+export const MAX_IDENTIFIER_LENGTH = 128;
+// HEX() returns at most 32,672 bytes, so a key column of more than half of
+// that cannot be paged by its hex (no real key is that long).
+const MAX_HEX_KEY_BYTES = 16_336;
 
 export interface ScanPlan {
   schema: string;
@@ -272,6 +287,52 @@ function binaryColumn(name: string, type: string, ref: string): PlannedColumn {
   };
 }
 
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+// CHAR, VARCHAR and GRAPHIC columns, which the driver hands over as text. What
+// the driver decodes is not always what the database holds: it ends a string at
+// its first NUL ('x\0y' arrives as 'x', a CHAR of NULs as ''), and bytes that
+// are not UTF-8 arrive as U+FFFD. Neither is detectable from the text alone, so
+// the database reports what it holds — the size in bytes, the length in
+// characters, and whether the value really contains U+FFFD — and a value that
+// does not match is not delivered. The API refuses a NUL in a value anyway.
+const FFFD_BYTES = "CAST(X'EFBFBD' AS VARCHAR(3))";
+function textColumn(name: string, type: string, expr: string, graphic: boolean): PlannedColumn {
+  const cells = [expr, `LENGTH(${expr}, CODEUNITS32)`];
+  if (graphic) cells.push(`LENGTH(${expr}, OCTETS)`);
+  else cells.push(`LENGTH(${expr}, OCTETS)`, `CASE WHEN LOCATE(${FFFD_BYTES}, ${expr}) > 0 THEN 1 ELSE 0 END`);
+  return {
+    name,
+    type,
+    kind: "text",
+    cells,
+    decode(row) {
+      const cell = row[0];
+      if (cell === null) return { text: null };
+      const value = typeof cell === "string" ? cell : cell.toString("utf-8");
+      const chars = Number(row[1]);
+      const octets = Number(row[2]);
+      const expectedBytes = graphic ? Buffer.byteLength(value, "utf16le") : Buffer.byteLength(value, "utf-8");
+      const hasFffd = value.includes("\uFFFD");
+      const dbHasFffd = !graphic && Number(row[3]) === 1;
+      if (
+        value.includes("\u0000") ||
+        expectedBytes !== octets ||
+        Array.from(value).length !== chars ||
+        (!graphic && hasFffd !== dbHasFffd)
+      ) {
+        return {
+          text: null,
+          problem:
+            `column "${name}": the value read (${expectedBytes} bytes, ${Array.from(value).length} characters) does not match what the database holds ` +
+            `(${octets} bytes, ${chars} characters): it contains a NUL or bytes that are not valid UTF-8, which cannot be delivered faithfully; not delivered`,
+        };
+      }
+      return { text: value };
+    },
+  };
+}
+
 function simple(
   name: string,
   type: string,
@@ -319,10 +380,13 @@ function planColumn(col: ColumnMeta): PlannedColumn | undefined {
     if (col.bitData) return binaryColumn(col.name, type, ref);
     // CHARACTER(n) is padded with blanks to its length: the padding is not
     // data, so it is not sent. VARCHAR is sent exactly as stored.
-    return simple(col.name, type, "text", t === "CHARACTER" ? `RTRIM(${ref})` : ref);
+    // LONG VARCHAR cannot be given to most functions; as a VARCHAR it can.
+    const base = t === "CHARACTER" ? `RTRIM(${ref})` : t === "LONG VARCHAR" ? `CAST(${ref} AS VARCHAR(32700))` : ref;
+    return textColumn(col.name, type, base, false);
   }
   if (GRAPHIC_TYPES.has(t)) {
-    return simple(col.name, type, "text", t === "GRAPHIC" ? `RTRIM(${ref})` : ref);
+    const base = t === "GRAPHIC" ? `RTRIM(${ref})` : t === "LONG VARGRAPHIC" ? `CAST(${ref} AS VARGRAPHIC(16350))` : ref;
+    return textColumn(col.name, type, base, true);
   }
   if (t === "CLOB" || t === "DBCLOB") return lobColumn(col.name, type, ref);
   if (t === "BLOB") return binaryColumn(col.name, type, ref);
@@ -353,21 +417,32 @@ function keyColumn(col: ColumnMeta, planned: PlannedColumn): KeyColumn {
   const ref = `t.${quote(col.name)}`;
   const t = col.typeName;
   let paramCast: string;
-  let cursorExpr = planned.cells[0];
   if (INTEGER_TYPES.has(t)) paramCast = t;
   else if (t === "DECIMAL") paramCast = `DECIMAL(${col.length},${col.scale})`;
   else if (t === "DATE" || t === "TIME") paramCast = t;
   else if (t === "TIMESTAMP") paramCast = `TIMESTAMP(${col.scale})`;
   else {
     // CHARACTER and VARCHAR compare with blank padding, so the padded or the
-    // trimmed text finds the same row. The raw value is used for the cursor.
-    paramCast = `VARCHAR(${Math.max(col.length, 1)})`;
-    cursorExpr = ref;
+    // trimmed text finds the same row. The cursor is the hex of the stored
+    // bytes and goes back as the same bytes (see KeyColumn).
+    const n = Math.max(col.length, 1);
+    return {
+      name: col.name,
+      typeName: t,
+      cursorExpr: `HEX(${ref})`,
+      // The parameter is typed: an untyped HEXTORAW(?) is described as a short string and the driver
+      // refuses a longer value (CLI0109E, found with a 500-byte key).
+      paramExpr: `CAST(CAST(HEXTORAW(CAST(? AS VARCHAR(${2 * n}))) AS VARCHAR(${n}) FOR BIT DATA) AS VARCHAR(${n}))`,
+      hexCursor: true,
+    };
   }
-  return { name: col.name, typeName: t, cursorExpr, paramCast };
+  return { name: col.name, typeName: t, cursorExpr: planned.cells[0], paramExpr: `CAST(? AS ${paramCast})`, hexCursor: false };
 }
 
 function keyProblem(fullName: string, col: ColumnMeta): string | undefined {
+  if ((col.typeName === "CHARACTER" || col.typeName === "VARCHAR") && !col.bitData && col.length > MAX_HEX_KEY_BYTES) {
+    return `${fullName}: key column "${col.name}" is declared ${col.length} bytes long; the agent can page by a key of at most ${MAX_HEX_KEY_BYTES} bytes.`;
+  }
   if (KEY_TYPES.has(col.typeName) && !col.bitData) return undefined;
   const why =
     col.typeName === "REAL" || col.typeName === "DOUBLE" || col.typeName === "DECFLOAT"
@@ -425,6 +500,10 @@ export function buildScanPlan(
       `${fullName}: no PRIMARY KEY found. Set keyColumns for this table in DB2_TABLES to name the NOT NULL column(s) that uniquely identify a row. ` +
         `A table without a key is not protected.`,
     );
+  }
+
+  if (keyNames.length > MAX_KEY_COLUMNS) {
+    throw new RefusedError(`${fullName}: ${keyNames.length} key columns, but the ROOTKey API accepts at most ${MAX_KEY_COLUMNS}`);
   }
 
   const rowChangeColumns = meta.columns.filter((c) => c.rowChange).map((c) => c.name);
@@ -558,8 +637,8 @@ export function pageSql(plan: ScanPlan, request: Pick<PageRequest, "limit"> & { 
   }
   if (request.after) {
     const terms = plan.keys.map((k, i) => {
-      const equal = plan.keys.slice(0, i).map((e) => `t.${quote(e.name)} = CAST(? AS ${e.paramCast})`);
-      return `(${[...equal, `t.${quote(k.name)} > CAST(? AS ${k.paramCast})`].join(" AND ")})`;
+      const equal = plan.keys.slice(0, i).map((e) => `t.${quote(e.name)} = ${e.paramExpr}`);
+      return `(${[...equal, `t.${quote(k.name)} > ${k.paramExpr}`].join(" AND ")})`;
     });
     conditions.push(terms.length === 1 ? terms[0] : `(${terms.join(" OR ")})`);
   }
@@ -590,6 +669,11 @@ export function pageCursor(plan: ScanPlan, row: Cell[]): string[] {
     const cell = row[start + i];
     return typeof cell === "string" ? cell : String(cell);
   });
+}
+
+/** True when two cursors are the same position. */
+export function sameCursor(a: string[] | undefined, b: string[]): boolean {
+  return a !== undefined && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 // --- Records ---------------------------------------------------------------
@@ -634,6 +718,12 @@ export interface DecodedRow {
   // Set when the row cannot be delivered (see Decoded.problem). The record is
   // still returned: its key identifies the row in the dead-letter file.
   problem?: string;
+  // Set when the row has no key the API can take: empty, longer than the API
+  // allows, containing a NUL, or not valid UTF-8. Such a row can never be
+  // delivered, and nothing about it may be stored under a key: `record.key` is
+  // then not a key but a stand-in that identifies the row (the raw cursor
+  // cells), good for hashing and never for sending.
+  keyProblem?: string;
 }
 
 /**
@@ -652,13 +742,36 @@ export function decodeRow(plan: ScanPlan, row: Cell[], scn: string): DecodedRow 
     texts.set(col.name, decoded.text);
     data[col.name] = convert(decoded.text, col.kind);
   }
-  const parts = plan.keys.map((k) => {
-    const text = texts.get(k.name);
-    // Key columns are NOT NULL, so a null here means the row is unusable.
-    return keyPart(k, text ?? "");
+  const keyCells = row.slice(at);
+  let keyProblem: string | undefined;
+  const parts = plan.keys.map((k, i) => {
+    if (!k.hexCursor) {
+      // Key columns are NOT NULL, so a null here means the row is unusable.
+      return keyPart(k, texts.get(k.name) ?? "");
+    }
+    // The key's own bytes, as the database holds them.
+    const bytes = Buffer.from(String(keyCells[i] ?? ""), "hex");
+    let text: string;
+    try {
+      text = STRICT_UTF8.decode(bytes);
+    } catch {
+      keyProblem ??= `key column "${k.name}" is not valid UTF-8`;
+      return "";
+    }
+    if (text.includes("\u0000")) keyProblem ??= `key column "${k.name}" contains a NUL character`;
+    return keyPart(k, text);
   });
+  const key = encodeKey(parts);
+  if (!keyProblem && key.length === 0) keyProblem = "the key is empty (an empty or all-blank string)";
+  if (!keyProblem && key.length > MAX_KEY_LENGTH) {
+    keyProblem = `the key is ${key.length} characters long, above the ${MAX_KEY_LENGTH} the API accepts`;
+  }
+  if (keyProblem) {
+    const identity = JSON.stringify(keyCells.map((c) => (typeof c === "string" ? c : String(c))));
+    return { record: { operation: "upsert", key: identity, hash: hashData(data), scn, data }, problem, keyProblem };
+  }
   return {
-    record: { operation: "upsert", key: encodeKey(parts), hash: hashData(data), scn, data },
+    record: { operation: "upsert", key, hash: hashData(data), scn, data },
     problem,
   };
 }

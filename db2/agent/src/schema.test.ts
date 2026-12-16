@@ -155,10 +155,25 @@ describe("the SQL that renders each type", () => {
   });
 
   it("drops the padding of CHAR and GRAPHIC, and keeps VARCHAR as stored", () => {
-    expect(sqlOf(column("S", "CHARACTER", { length: 10 }))).toEqual(['RTRIM(t."S")']);
-    expect(sqlOf(column("S", "VARCHAR", { length: 10 }))).toEqual(['t."S"']);
-    expect(sqlOf(column("S", "GRAPHIC", { length: 5 }))).toEqual(['RTRIM(t."S")']);
-    expect(sqlOf(column("S", "VARGRAPHIC", { length: 5 }))).toEqual(['t."S"']);
+    expect(sqlOf(column("S", "CHARACTER", { length: 10 }))[0]).toBe('RTRIM(t."S")');
+    expect(sqlOf(column("S", "VARCHAR", { length: 10 }))[0]).toBe('t."S"');
+    expect(sqlOf(column("S", "GRAPHIC", { length: 5 }))[0]).toBe('RTRIM(t."S")');
+    expect(sqlOf(column("S", "VARGRAPHIC", { length: 5 }))[0]).toBe('t."S"');
+  });
+
+  it("asks the database what a character value holds, so that the driver's text can be checked", () => {
+    expect(sqlOf(column("S", "VARCHAR", { length: 10 }))).toEqual([
+      't."S"',
+      'LENGTH(t."S", CODEUNITS32)',
+      'LENGTH(t."S", OCTETS)',
+      `CASE WHEN LOCATE(CAST(X'EFBFBD' AS VARCHAR(3)), t."S") > 0 THEN 1 ELSE 0 END`,
+    ]);
+    expect(sqlOf(column("S", "CHARACTER", { length: 10 }))[1]).toBe('LENGTH(RTRIM(t."S"), CODEUNITS32)');
+    // GRAPHIC is UTF-16 inside the database: no U+FFFD probe.
+    expect(sqlOf(column("S", "VARGRAPHIC", { length: 5 }))).toHaveLength(3);
+    // LONG VARCHAR cannot be given to those functions as it is.
+    expect(sqlOf(column("S", "LONG VARCHAR"))[0]).toBe('CAST(t."S" AS VARCHAR(32700))');
+    expect(sqlOf(column("S", "LONG VARGRAPHIC"))[0]).toBe('CAST(t."S" AS VARGRAPHIC(16350))');
   });
 
   it("guards large objects inside the database and reports their length", () => {
@@ -349,6 +364,9 @@ describe("planning a table", () => {
   });
 });
 
+// A CHAR or VARCHAR key goes back to the database as hex of its bytes.
+const HEXPARAM = (n: number): string => `CAST(CAST(HEXTORAW(CAST(? AS VARCHAR(${2 * n}))) AS VARCHAR(${n}) FOR BIT DATA) AS VARCHAR(${n}))`;
+
 describe("paging SQL", () => {
   const one = plan([ID, column("V", "VARCHAR", { length: 5 })]);
   const composite = plan(
@@ -358,7 +376,8 @@ describe("paging SQL", () => {
 
   it("reads the first page without a condition, in key order, at the default isolation", () => {
     expect(pageSql(one, { after: false, since: false, limit: 1000 })).toBe(
-      'SELECT CAST(t."ID" AS VARCHAR(20)), t."V", CAST(t."ID" AS VARCHAR(20)) FROM "APP"."ORDERS" t ' +
+      'SELECT CAST(t."ID" AS VARCHAR(20)), t."V", LENGTH(t."V", CODEUNITS32), LENGTH(t."V", OCTETS), ' +
+        `CASE WHEN LOCATE(CAST(X'EFBFBD' AS VARCHAR(3)), t."V") > 0 THEN 1 ELSE 0 END, CAST(t."ID" AS VARCHAR(20)) FROM "APP"."ORDERS" t ` +
         'ORDER BY t."ID" FETCH FIRST 1000 ROWS ONLY FOR READ ONLY WITH CS',
     );
   });
@@ -370,10 +389,10 @@ describe("paging SQL", () => {
   it("spells a composite key out as OR of ANDs, not as a row comparison", () => {
     const sql = pageSql(composite, { after: true, since: false, limit: 10 });
     expect(sql).toContain(
-      'WHERE ((t."A" > CAST(? AS VARCHAR(10))) OR (t."A" = CAST(? AS VARCHAR(10)) AND t."B" > CAST(? AS DECIMAL(9,2))) OR ' +
-        '(t."A" = CAST(? AS VARCHAR(10)) AND t."B" = CAST(? AS DECIMAL(9,2)) AND t."C" > CAST(? AS DATE)))',
+      `WHERE ((t."A" > ${HEXPARAM(10)}) OR (t."A" = ${HEXPARAM(10)} AND t."B" > CAST(? AS DECIMAL(9,2))) OR ` +
+        `(t."A" = ${HEXPARAM(10)} AND t."B" = CAST(? AS DECIMAL(9,2)) AND t."C" > CAST(? AS DATE)))`,
     );
-    expect(sql).not.toMatch(/\(t\."A", /);
+    expect(sql).not.toMatch(/\(t\."A", t\."B"/);
     expect(sql).toContain('ORDER BY t."A", t."B", t."C"');
     expect(pageParams(composite, { after: ["x", "1.50", "2026-01-01"], limit: 1 })).toEqual([
       "x",
@@ -397,19 +416,26 @@ describe("paging SQL", () => {
     const p = plan([column("K", "TIMESTAMP", { scale: 12, notNull: true }), column("S", "CHARACTER", { length: 8, notNull: true })], ["K", "S"]);
     const sql = pageSql(p, { after: true, since: false, limit: 5 });
     expect(sql).toContain("CAST(? AS TIMESTAMP(12))");
-    expect(sql).toContain("CAST(? AS VARCHAR(8))");
-    // The cursor of a CHARACTER key is the raw value, not the trimmed one.
-    expect(p.selectList.slice(-2)).toEqual([`VARCHAR_FORMAT(t."K", 'YYYY-MM-DD HH24:MI:SS.FF12')`, 't."S"']);
+    expect(sql).toContain(HEXPARAM(8));
+    // The cursor of a CHARACTER key is the hex of the stored bytes (padding included), not the driver's text.
+    expect(p.selectList.slice(-2)).toEqual([`VARCHAR_FORMAT(t."K", 'YYYY-MM-DD HH24:MI:SS.FF12')`, 'HEX(t."S")']);
   });
 
   it("takes the cursor from the cells after the columns'", () => {
     const withLob = plan([ID, column("C", "CLOB")]);
     // ID, C value, C length, then the key cursor.
     expect(pageCursor(withLob, ["7", "text", "4", "7"])).toEqual(["7"]);
-    expect(pageCursor(composite, ["x", "1.50", "2026-01-01", "5", "x ", "1.50", "2026-01-01"])).toEqual(["x ", "1.50", "2026-01-01"]);
-    expect(pageCursor(one, ["1", "a", null] as Cell[])).toEqual(["null"]);
+    // composite: A (text, 3 checks), B, C, V (a number), then the three cursors; A's is its hex.
+    expect(pageCursor(composite, ["x", "1", "1", "0", "1.50", "2026-01-01", "5", "7820", "1.50", "2026-01-01"])).toEqual(["7820", "1.50", "2026-01-01"]);
+    expect(pageCursor(one, ["1", "a", "1", "1", "0", null] as Cell[])).toEqual(["null"]);
   });
 });
+
+// What the planned SELECT returns for a CHAR/VARCHAR value: the text, then what the
+// database says about it (characters, bytes, genuine U+FFFD).
+const vc = (v: string | null): Cell[] =>
+  v === null ? [null, null, null, null] : [v, String(Array.from(v).length), String(Buffer.byteLength(v)), v.includes("\uFFFD") ? "1" : "0"];
+const hexOf = (v: string): string => Buffer.from(v).toString("hex").toUpperCase();
 
 describe("decoding a row", () => {
   const rows = (p: ScanPlan, cells: Cell[]) => decodeRow(p, cells, "2026-07-01 12:00:00.000000");
@@ -423,7 +449,7 @@ describe("decoding a row", () => {
       column("NAME", "VARCHAR", { length: 20 }),
       column("NOTE", "VARCHAR", { length: 20 }),
     ]);
-    const { record, problem } = rows(p, ["1042", ".50", "9223372036854775807", "TRUE", "Ana Silva", null, "1042"]);
+    const { record, problem } = rows(p, ["1042", ".50", "9223372036854775807", "TRUE", ...vc("Ana Silva"), ...vc(null), "1042"]);
     expect(problem).toBeUndefined();
     expect(record).toMatchObject({
       operation: "upsert",
@@ -432,7 +458,7 @@ describe("decoding a row", () => {
       data: { ID: 1042, TOTAL: "0.50", BIG: "9223372036854775807", PAID: true, NAME: "Ana Silva", NOTE: null },
     });
     expect(record.hash).toBe(hashData(record.data));
-    expect(rows(p, ["1042", "100.00", "1", "FALSE", "x", "y", "1042"]).record.data.PAID).toBe(false);
+    expect(rows(p, ["1042", "100.00", "1", "FALSE", ...vc("x"), ...vc("y"), "1042"]).record.data.PAID).toBe(false);
   });
 
   it("spells every DECIMAL spelling Db2 may produce the same way", () => {
@@ -452,19 +478,20 @@ describe("decoding a row", () => {
 
   it("spells CHAR and VARCHAR keys without trailing blanks and keeps leading ones", () => {
     const p = plan([column("K", "VARCHAR", { length: 10, notNull: true }), column("V", "INTEGER")], ["K"]);
-    expect(rows(p, ["abc  ", "1", "abc  "]).record.key).toBe("abc");
-    expect(rows(p, ["abc", "1", "abc"]).record.key).toBe("abc");
-    expect(rows(p, [" abc", "1", " abc"]).record.key).toBe(" abc");
-    expect(rows(p, ["ABC", "1", "ABC"]).record.key).toBe("ABC");
+    const row = (k: string) => rows(p, [...vc(k), "1", hexOf(k)]).record;
+    expect(row("abc  ").key).toBe("abc");
+    expect(row("abc").key).toBe("abc");
+    expect(row(" abc").key).toBe(" abc");
+    expect(row("ABC").key).toBe("ABC");
     // The value itself is sent as stored.
-    expect(rows(p, ["abc  ", "1", "abc  "]).record.data.K).toBe("abc  ");
+    expect(row("abc  ").data.K).toBe("abc  ");
     const c = plan([column("K", "CHARACTER", { length: 10, notNull: true })], ["K"]);
-    expect(rows(c, ["abc", "abc       "]).record.key).toBe("abc");
+    expect(rows(c, [...vc("abc"), hexOf("abc       ")]).record.key).toBe("abc");
   });
 
   it("builds a composite key as a JSON array", () => {
     const p = plan([column("A", "VARCHAR", { length: 5, notNull: true }), column("B", "INTEGER", { notNull: true })], ["A", "B"]);
-    expect(rows(p, ["A-1", "2", "A-1", "2"]).record.key).toBe('["A-1","2"]');
+    expect(rows(p, [...vc("A-1"), "2", hexOf("A-1"), "2"]).record.key).toBe('["A-1","2"]');
   });
 
   it("delivers a large object up to the limit and refuses what is above it, without hashing a wrong value", () => {
@@ -504,8 +531,9 @@ describe("decoding a row", () => {
 
   it("reads a text cell that arrived as bytes", () => {
     const p = plan([ID, column("V", "VARCHAR", { length: 5 })]);
-    expect(rows(p, ["1", Buffer.from("héllo"), "1"]).record.data.V).toBe("héllo");
-    expect(rows(p, ["1", Buffer.from("héllo"), "1"]).record.hash).toBe(rows(p, ["1", "héllo", "1"]).record.hash);
+    const as = (v: string | Buffer) => ["1", ...[typeof v === "string" ? v : v, ...vc("héllo").slice(1)], "1"];
+    expect(rows(p, as(Buffer.from("héllo"))).record.data.V).toBe("héllo");
+    expect(rows(p, as(Buffer.from("héllo"))).record.hash).toBe(rows(p, as("héllo")).record.hash);
   });
 });
 

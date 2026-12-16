@@ -25,7 +25,7 @@ import { postRecords } from "./rootkey";
 import { buildScanPlan, decodeRow, pageCursor, pageSql, ScanPlan, TableMeta } from "./schema";
 import { StateStore } from "./state";
 import { syncTable } from "./capture";
-import { sourceId, SyncOptions } from "./sync";
+import { keyRef, sourceId, SyncOptions } from "./sync";
 import { FakeRootkey, quietLog, startFakeRootkey } from "./testkit";
 
 const HOST = process.env.DB2_TEST_HOST ?? "localhost";
@@ -182,7 +182,7 @@ function config(table: string, extra: Partial<Config> = {}): Config {
   };
 }
 
-const cycle = (cfg: Config, extra: { now?: () => number } = {}) =>
+const cycle = (cfg: Config, extra: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {}) =>
   runCycle(cfg, {
     openSource: () => openSource(cfg.db2),
     store,
@@ -701,7 +701,7 @@ suite(`Db2 integration${SKIP ? ` (skipped: ${SKIP})` : ""}`, () => {
       expect(await cycle(config("SPL"))).toBe(true);
       expect(server.live("rk_SPL")).toHaveLength(29);
       expect(server.live("rk_SPL")).not.toContain("17");
-      expect(out.lines.some((l) => l.includes('key="17"'))).toBe(true);
+      expect(out.lines.some((l) => l.includes(`key_hash=${keyRef("17").keyHash}`))).toBe(true);
     });
   });
 
@@ -891,6 +891,170 @@ suite(`Db2 integration${SKIP ? ` (skipped: ${SKIP})` : ""}`, () => {
       }
     }, 60_000);
   });
+
+  // The driver ends a string at its first NUL and turns bytes that are not UTF-8
+  // into U+FFFD. These are the rows that used to be paged wrongly, delivered
+  // changed, or deleted from ROOTKey while they still existed in Db2.
+  describe("characters the driver cannot represent", () => {
+    const live = (table: string) => server.live(`rk_${table}`);
+    const deletes = () => server.calls.flatMap((c) => c.body.records).filter((r) => r.operation === "delete");
+    const letters = () => out.lines.filter((l) => l.includes("rootkey.record.dead_letter"));
+    // A cap of one row per second makes every page one row; the sleeps are skipped so that it costs no time.
+    const noSleep = { sleep: async (): Promise<void> => undefined };
+    type Sent = { key: string; operation: string; data: { V: string } };
+    const sentRecords = (): Sent[] => server.calls.flatMap((c) => c.body.records) as unknown as Sent[];
+
+    it("pages past a key with a NUL without skipping its neighbours, and never deletes them", async () => {
+      await sql("CREATE TABLE GK1 (K VARCHAR(10) NOT NULL PRIMARY KEY, V INT)");
+      for (const [k, v] of [["a\u0000b", 1], ["a\u0001", 2], ["a\t", 3], ["a", 4], ["b", 5]] as const) await sql("INSERT INTO GK1 VALUES (?, ?)", [k, v]);
+      const cfg = config("GK1");
+      const run = (maxRows: number) => cycle({ ...cfg, scanMaxRowsPerSecond: maxRows }, noSleep);
+      await run(0);
+      expect(live("GK1")).toEqual(["a", "a\u0001", "a\t", "b"]);
+      expect(letters()).toHaveLength(1);
+      // One row per page: the next page must start after the real last key.
+      server.calls.length = 0;
+      out.lines.length = 0;
+      await run(1);
+      expect(deletes()).toEqual([]);
+      expect(live("GK1")).toEqual(["a", "a\u0001", "a\t", "b"]);
+      // The row with the NUL is reported once, not on every cycle.
+      expect(letters()).toEqual([]);
+      expect(server.violations).toEqual([]);
+    }, 90_000);
+
+    it("finishes a scan over keys that are not valid UTF-8 instead of repeating a page forever", async () => {
+      await sql("CREATE TABLE GK2 (K VARCHAR(10) NOT NULL PRIMARY KEY, V INT)");
+      for (const k of ["X'61FF'", "X'61FE'"]) await sql(`INSERT INTO GK2 VALUES (CAST(${k} AS VARCHAR(10)), 1)`);
+      await sql("INSERT INTO GK2 VALUES ('b', 3)");
+      await sql("INSERT INTO GK2 VALUES ('a', 4)");
+      const cfg = config("GK2", { scanMaxRowsPerSecond: 1 });
+      const done = await Promise.race([cycle(cfg, noSleep), new Promise((r) => setTimeout(() => r("TIMEOUT"), 45_000))]);
+      expect(done).toBe(true);
+      expect(live("GK2")).toEqual(["a", "b"]);
+      expect(letters()).toHaveLength(2);
+      expect(deletes()).toEqual([]);
+      out.lines.length = 0;
+      await cycle(cfg, noSleep);
+      expect(letters()).toEqual([]);
+    }, 90_000);
+
+    it("pages a table whose keys are empty, blank, padded, multi-byte or astral", async () => {
+      await sql("CREATE TABLE GK3 (K VARCHAR(4 CODEUNITS32) NOT NULL PRIMARY KEY, V INT)");
+      for (const k of ["日本日本", "日本日語", "😀😀😀😀", "abcd", "ab  ", "é"]) await sql("INSERT INTO GK3 VALUES (?, 1)", [k]);
+      const cfg = config("GK3", { scanMaxRowsPerSecond: 1 });
+      await cycle(cfg, noSleep);
+      expect(live("GK3")).toEqual(["abcd", "ab", "é", "日本日本", "日本日語", "😀😀😀😀"].sort());
+      server.calls.length = 0;
+      await cycle(cfg, noSleep);
+      expect(server.calls).toEqual([]);
+    }, 90_000);
+
+    it("pages a table with long keys: the cursor goes back to the database as a typed parameter", async () => {
+      await sql("CREATE TABLE GK8 (K VARCHAR(600) NOT NULL PRIMARY KEY, V INT)");
+      for (const c of ["a", "b", "c", "d"]) await sql(`INSERT INTO GK8 VALUES (REPEAT('${c}', 500), 1)`);
+      const cfg = config("GK8", { scanMaxRowsPerSecond: 1 });
+      await cycle(cfg, noSleep);
+      expect(out.lines.filter((l) => l.includes("table_failed"))).toEqual([]);
+      expect(live("GK8")).toEqual(["a", "b", "c", "d"].map((c) => c.repeat(500)));
+    }, 90_000);
+
+    it("does not deliver 'x\\0y' as 'x', nor a CHAR of NULs as an empty string, and keeps the record alive", async () => {
+      await sql("CREATE TABLE GV1 (ID INT NOT NULL PRIMARY KEY, V VARCHAR(10), C CHAR(5), G VARGRAPHIC(10))");
+      await sql("INSERT INTO GV1 VALUES (1, 'ok', 'ok', 'ok')");
+      await sql("INSERT INTO GV1 VALUES (2, 'fine', 'fine', 'fine')");
+      const cfg = config("GV1");
+      await cycle(cfg);
+      expect(live("GV1")).toEqual(["1", "2"]);
+      const sentBefore = server.calls.length;
+
+      await sql("UPDATE GV1 SET V = ? WHERE ID = 2", ["x\u0000y"]);
+      await sql("UPDATE GV1 SET C = CAST(X'0000' AS CHAR(5)) WHERE ID = 1");
+      out.lines.length = 0;
+      await cycle(cfg);
+      expect(server.calls.length).toBe(sentBefore);
+      expect(live("GV1")).toEqual(["1", "2"]);
+      expect(letters()).toHaveLength(2);
+      expect(letters().join("\n")).toContain("not valid UTF-8");
+      expect(deletes()).toEqual([]);
+      // Not stored as delivered: the stored hash is still the old row's.
+      expect(sentRecords().every((r) => r.data.V !== "x")).toBe(true);
+    }, 90_000);
+
+    it("does not deliver bytes that are not UTF-8 as U+FFFD, and still delivers a genuine U+FFFD", async () => {
+      await sql("CREATE TABLE GV2 (ID INT NOT NULL PRIMARY KEY, V VARCHAR(10))");
+      await sql("INSERT INTO GV2 VALUES (1, CAST(X'61FF' AS VARCHAR(10)))");
+      await sql("INSERT INTO GV2 VALUES (2, CAST(X'F09F98' AS VARCHAR(10)))");
+      await sql("INSERT INTO GV2 VALUES (3, 'a' || CAST(X'EFBFBD' AS VARCHAR(10)))");
+      await sql("INSERT INTO GV2 VALUES (4, 'plain')");
+      await cycle(config("GV2"));
+      const sent = Object.fromEntries(sentRecords().map((r) => [r.key, r.data.V]));
+      expect(sent).toEqual({ "3": "a\uFFFD", "4": "plain" });
+      expect(letters()).toHaveLength(2);
+    }, 90_000);
+
+    it("gives 'a', 'a\\0b' and 'a\\0c' their own treatment instead of one shared key, and the table goes quiet", async () => {
+      await sql("CREATE TABLE GK4 (K VARCHAR(10) NOT NULL PRIMARY KEY, V VARCHAR(5), C CHAR(5))");
+      await sql("INSERT INTO GK4 VALUES (?, 'v1', 'ab')", ["a"]);
+      await sql("INSERT INTO GK4 VALUES (?, 'v2', ?)", ["a\u0000b", "x"]);
+      await sql("INSERT INTO GK4 VALUES (?, 'v3', 'z')", ["a\u0000c"]);
+      const cfg = config("GK4");
+      await cycle(cfg);
+      expect(sentRecords().map((r) => `${r.key}:${r.data.V}`)).toEqual(["a:v1"]);
+      server.calls.length = 0;
+      out.lines.length = 0;
+      await cycle(cfg);
+      await cycle(cfg);
+      expect(server.calls).toEqual([]);
+      expect(letters()).toEqual([]);
+    }, 90_000);
+
+    it("reports an empty key and an over-long composite key once, without their values, and never loops on them", async () => {
+      await sql("CREATE TABLE GK5 (K VARCHAR(10) NOT NULL PRIMARY KEY, V INT)");
+      await sql("INSERT INTO GK5 VALUES ('', 1)");
+      await sql("INSERT INTO GK5 VALUES ('a', 2)");
+      // No primary key fits an index entry this long: the key comes from keyColumns. Quotes are escaped in the key's JSON, so it grows.
+      await sql("CREATE TABLE GK6 (A VARCHAR(1800) NOT NULL, B VARCHAR(1800) NOT NULL, V INT)");
+      await sql("INSERT INTO GK6 VALUES (REPEAT('\"', 1100), REPEAT('\"', 1100), 1)");
+      await sql("INSERT INTO GK6 VALUES ('ok', 'fine', 2)");
+      await sql("CREATE TABLE GK7 (K CHAR(4) NOT NULL PRIMARY KEY, V INT)");
+      await sql("INSERT INTO GK7 VALUES ('', 1)");
+      await sql("INSERT INTO GK7 VALUES ('b', 2)");
+
+      for (const table of ["GK5", "GK6", "GK7"]) {
+        const cfg = config(table, { scanMaxRowsPerSecond: 1 });
+        if (table === "GK6") cfg.tables[0].keyColumns = ["A", "B"];
+        out.lines.length = 0;
+        await cycle(cfg, noSleep);
+        expect(letters()).toHaveLength(1);
+        out.lines.length = 0;
+        await cycle(cfg, noSleep);
+        expect(letters()).toEqual([]);
+      }
+      expect(live("GK5")).toEqual(["a"]);
+      expect(live("GK6")).toEqual([JSON.stringify(["ok", "fine"])]);
+      expect(live("GK7")).toEqual(["b"]);
+      const file = fs.readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8");
+      expect(file).not.toContain('\\"\\"\\"\\"\\"');
+      expect(file).toContain("keyHash");
+      expect(server.violations).toEqual([]);
+    }, 90_000);
+
+    it("an update the API refuses does not turn into a delete of the row that still exists", async () => {
+      await sql("CREATE TABLE GU1 (ID INT NOT NULL PRIMARY KEY, V VARCHAR(10))");
+      for (let i = 1; i <= 5; i++) await sql("INSERT INTO GU1 VALUES (?, ?)", [i, `n${i}`]);
+      const cfg = config("GU1");
+      await cycle(cfg);
+      await sql("UPDATE GU1 SET V = 'refused' WHERE ID = 3");
+      server.reject.add("3");
+      out.lines.length = 0;
+      await cycle(cfg);
+      expect(deletes()).toEqual([]);
+      expect(live("GU1")).toEqual(["1", "2", "3", "4", "5"]);
+      expect(letters()).toHaveLength(1);
+    }, 90_000);
+  });
+
 });
 
 function hash(text: string): number {
