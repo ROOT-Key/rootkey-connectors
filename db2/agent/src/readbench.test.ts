@@ -50,12 +50,15 @@ const conn = {
 
 run(`read-side benchmark${ROWS > 0 ? "" : " (skipped: set DB2_TEST_BENCH_ROWS)"}`, () => {
   const SCHEMA = `RKBENCH_${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const ibm = require("ibm_db");
+  // Loaded in beforeAll: describe bodies run even when the suite is skipped, and the
+  // driver does not load on a machine without libxml2 (CI), which would fail the file.
+  let ibm: { open(cs: string, opts: unknown): Promise<typeof admin> };
   let admin: { query(q: { sql: string; params?: unknown[] }): Promise<unknown[][]>; close(): Promise<unknown> };
 
   beforeAll(async () => {
     process.env.DB2CODEPAGE = "1208";
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    ibm = require("ibm_db");
     const cs = `DATABASE=${conn.database};HOSTNAME=${HOST};PORT=${PORT};PROTOCOL=TCPIP;UID=${conn.user};PWD=${conn.password};`;
     admin = await ibm.open(cs, { fetchMode: 3 });
     await admin.query({ sql: `CREATE SCHEMA ${SCHEMA}` });
