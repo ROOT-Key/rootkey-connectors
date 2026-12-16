@@ -57,6 +57,9 @@ type Env = Record<string, string | undefined>;
 // table list is operator-supplied configuration, but it is still interpolated.
 // Db2 identifiers are at most 128 bytes.
 const IDENTIFIER = /^[^"\0]{1,128}$/;
+// The SCHEMA.TABLE short form, the same as the Oracle agent's: ordinary
+// (unquoted) names only. Anything else goes through the JSON form.
+const SHORT_NAME = /^[A-Za-z0-9_$#]{1,128}$/;
 
 // Trailing newline only: `echo secret > file` adds one, and it is never part of
 // the secret. Inner whitespace is left alone.
@@ -177,10 +180,16 @@ export function parseTables(
         if (parts.length !== 2) {
           throw new Error(`DB2_TABLES: expected SCHEMA.TABLE, got "${entry}"`);
         }
-        return {
-          schema: checkIdentifier(parts[0].trim().toUpperCase(), "schema"),
-          table: checkIdentifier(parts[1].trim().toUpperCase(), "table"),
-        };
+        const [schema, table] = parts.map((p) => p.trim());
+        for (const [what, name] of [["schema", schema], ["table", table]]) {
+          if (!SHORT_NAME.test(name)) {
+            throw new Error(
+              `DB2_TABLES: ${what} "${name}" in "${entry}" is not valid in the SCHEMA.TABLE form ` +
+                `(letters, digits, _ $ #, at most 128 characters); use the JSON form, which takes the name exactly as written`,
+            );
+          }
+        }
+        return { schema: schema.toUpperCase(), table: table.toUpperCase() };
       });
   }
 

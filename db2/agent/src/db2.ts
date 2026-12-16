@@ -80,11 +80,69 @@ function asCell(value: unknown): Cell {
   return String(value);
 }
 
-export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
-  const connection = await loadDriver().open(connectionString(cfg), {
-    fetchMode: FETCH_ARRAY,
-    connectTimeout: 30,
+export interface OpenOptions {
+  // How long the logon may take in all, TLS handshake included. The driver's
+  // own connectTimeout covers only the TCP connect.
+  connectTimeoutMs?: number;
+  // What to do when it does not finish. The default ends the process, see below.
+  onHung?: (message: string) => void;
+}
+
+const HUNG = "rootkey.connector.fatal";
+
+function endProcess(message: string): void {
+  console.error(`${HUNG}: reason="${message}"`);
+  // process.exit() would wait for the blocked driver thread, so the process
+  // is ended outright. Nothing is lost by it: the state file is a SQLite
+  // database in WAL mode and delivery is at-least-once, so the next start
+  // continues from the last committed position; the container's restart
+  // policy brings the agent back.
+  process.kill(process.pid, "SIGKILL");
+}
+
+/**
+ * Open the connection, with a deadline.
+ *
+ * A server that accepts the TCP connection and then never answers (a TLS
+ * handshake against a port that does not speak TLS is the way to meet this)
+ * blocks the driver's logon call without end — tested: no CLI keyword
+ * (ConnectTimeout, ReceiveTimeout, TCPIPConnectTimeout) ends it. The call
+ * runs on a thread of Node's pool that cannot be cancelled, and a few of
+ * those exhaust the pool and freeze the agent. So the agent does not retry
+ * after such a hang; it ends and is restarted.
+ */
+function openWithDeadline(open: () => Promise<Connection>, timeoutMs: number, onHung: (m: string) => void): Promise<Connection> {
+  return new Promise<Connection>((resolve, reject) => {
+    const message =
+      `the Db2 logon did not finish within ${Math.round(timeoutMs / 1000)} s (the server accepts the connection but does not answer; ` +
+      `for DB2_SSL=true check that the port is a TLS port)`;
+    const timer = setTimeout(() => {
+      onHung(message);
+      reject(new Error(message));
+    }, timeoutMs);
+    open().then(
+      (c) => {
+        clearTimeout(timer);
+        resolve(c);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
   });
+}
+
+export async function openSource(cfg: ConnectionConfig, options: OpenOptions = {}): Promise<SourceDb> {
+  const connection = await openWithDeadline(
+    () =>
+      loadDriver().open(connectionString(cfg), {
+        fetchMode: FETCH_ARRAY,
+        connectTimeout: 30,
+      }),
+    options.connectTimeoutMs ?? 90_000,
+    options.onHung ?? endProcess,
+  );
 
   try {
     const run = async (sql: string, params: string[] = []): Promise<Cell[][]> => {

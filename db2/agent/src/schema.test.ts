@@ -8,6 +8,8 @@ import {
   isReservedName,
   MAX_COLUMNS,
   normalizeDecimal,
+  normalizeDouble,
+  normalizeReal,
   oversizedValue,
   pageCursor,
   pageParams,
@@ -50,6 +52,42 @@ describe("normalizeDecimal", () => {
     ["", ""],
   ])("%j -> %j", (input, expected) => {
     expect(normalizeDecimal(input)).toBe(expected);
+  });
+});
+
+describe("normalizeDouble / normalizeReal", () => {
+  it.each([
+    ["0.10000000000000001", "0.1"],
+    ["0.30000000000000004", "0.30000000000000004"],
+    ["123456789012345680", "123456789012345680"],
+    ["1.0000000000000000E-300", "1e-300"],
+    ["0", "0"],
+    ["-2.5", "-2.5"],
+    ["Infinity", "Infinity"],
+    ["NaN", "NaN"],
+  ])("DOUBLE %j -> %j", (input, expected) => {
+    expect(normalizeDouble(input)).toBe(expected);
+  });
+
+  it.each([
+    ["1.10000002384185791015625", "1.1"],
+    ["3.4028234663852886E+38", "3.4028235e+38"],
+    ["1.1754943508222875E-38", "1.1754944e-38"],
+    ["0.5", "0.5"],
+    ["16777216", "16777216"],
+    ["-0.100000001490116119384765625", "-0.1"],
+    ["NaN", "NaN"],
+  ])("REAL %j -> %j", (input, expected) => {
+    expect(normalizeReal(input)).toBe(expected);
+    // The shortest text reads back as the same 4-byte value.
+    if (Number.isFinite(Number(input))) expect(Math.fround(Number(expected))).toBe(Math.fround(Number(input)));
+  });
+
+  it("never returns more than 9 significant digits for a REAL", () => {
+    for (const x of [0.1, 1 / 3, 16777217, 1e-10, 123456.789]) {
+      const f = Math.fround(x);
+      expect(normalizeReal(String(f)).replace(/[^0-9]/g, "").replace(/^0+/, "").length).toBeLessThanOrEqual(10);
+    }
   });
 });
 
@@ -468,5 +506,12 @@ describe("decoding a row", () => {
     const p = plan([ID, column("V", "VARCHAR", { length: 5 })]);
     expect(rows(p, ["1", Buffer.from("héllo"), "1"]).record.data.V).toBe("héllo");
     expect(rows(p, ["1", Buffer.from("héllo"), "1"]).record.hash).toBe(rows(p, ["1", "héllo", "1"]).record.hash);
+  });
+});
+
+describe("quoting", () => {
+  it("writes a double quote inside a name twice", () => {
+    const p = plan([ID, column('a"b', "VARCHAR", { length: 5 })]);
+    expect(pageSql(p, { after: false, since: false, limit: 1 })).toContain('t."a""b"');
   });
 });

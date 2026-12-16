@@ -189,4 +189,68 @@ describe("agent against a ROOTKey API that checks the wire contract", () => {
     expect(statuses()).toEqual(["versioned", "deleted"]);
     expect(server.live("rk_conn_orders")).toEqual(["1", "3", "4", "5"]);
   });
+
+  describe("scn", () => {
+    // Decision: every record carries `scn`, the server's CURRENT TIMESTAMP at
+    // the start of the read that found the row, as text ("YYYY-MM-DD HH:MM:SS.ffffff",
+    // 26 characters; the API takes at most 40). In rowchange mode that is the
+    // watermark. Upserts and deletes alike, in both modes.
+    const SCN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/;
+
+    it("is sent on every record in scan mode: upserts and deletes", async () => {
+      db.clock = "2026-07-01 10:00:00.123456";
+      await cycle();
+      db.clock = "2026-07-01 10:05:00.654321";
+      table.put({ ID: "1", NAME: "x", AMT: "1.00" }).remove("5");
+      await cycle();
+      const records = server.calls.flatMap((c) => c.body.records);
+      expect(records.length).toBe(7);
+      for (const r of records) {
+        expect(r.scn).toMatch(SCN);
+        expect(r.scn.length).toBeLessThanOrEqual(40);
+      }
+      expect(records.slice(0, 5).map((r) => r.scn)).toEqual(Array(5).fill("2026-07-01 10:00:00.123456"));
+      expect(records.slice(5).map((r) => `${r.operation}:${r.scn}`)).toEqual([
+        "upsert:2026-07-01 10:05:00.654321",
+        "delete:2026-07-01 10:05:00.654321",
+      ]);
+      expect(server.violations).toEqual([]);
+    });
+
+    it("is the watermark in rowchange mode, in the first (full) read and in the incremental ones", async () => {
+      table.meta.columns.push(column("RCT", "TIMESTAMP", { scale: 6, notNull: true, rowChange: true }));
+      const cfg = config({ captureMode: "rowchange", fullScanIntervalMinutes: 60 });
+      const run = (): Promise<boolean> =>
+        runCycle(cfg, {
+          openSource: async () => db,
+          store,
+          post: (k, s, r) => postRecords({ apiUrl: server.url, recordsPath: cfg.rootkeyRecordsPath }, k, s, r),
+          retry: { maxAttempts: 1 },
+          log: out.log,
+        });
+      db.clock = "2026-07-01 10:00:00.000001";
+      await run();
+      expect(new Set(server.calls.flatMap((c) => c.body.records.map((r) => r.scn)))).toEqual(new Set(["2026-07-01 10:00:00.000001"]));
+      server.calls.length = 0;
+      db.clock = "2026-07-01 10:01:00.999999";
+      table.put({ ID: "2", NAME: "y", AMT: "2.00" }, "2026-07-01 10:00:30.000000");
+      await run();
+      expect(server.calls.flatMap((c) => c.body.records.map((r) => r.scn))).toEqual(["2026-07-01 10:01:00.999999"]);
+    });
+
+    it("the API's 40-character limit: the test server refuses a longer scn, and accepts exactly 40", async () => {
+      const post = (scn: string): Promise<Response> =>
+        fetch(`${server.url}/api-v1/connectors/records`, {
+          method: "POST",
+          headers: { "x-api-key": "k", "content-type": "application/json" },
+          body: JSON.stringify({
+            source: { type: "db2", database: "D", schema: "S", table: "T", keyColumns: ["ID"] },
+            records: [{ operation: "delete", key: "1", scn }],
+          }),
+        });
+      expect((await post("x".repeat(40))).status).toBe(200);
+      expect((await post("x".repeat(41))).status).toBe(400);
+      expect(server.violations).toHaveLength(1);
+    });
+  });
 });

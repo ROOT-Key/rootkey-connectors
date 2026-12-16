@@ -18,6 +18,21 @@ describe("parseTables", () => {
     expect(parseTables(" App.Orders ,", "k")).toEqual([{ schema: "APP", table: "ORDERS", apiKey: "k" }]);
   });
 
+  it.each(["app.or ders", "app.orders-2", 'app."orders"', "app.ord@ers", "a b.t", "app.", ".t", "ap\u00e9.t"])(
+    "refuses %j in the short form, which takes letters, digits and _ $ # only",
+    (entry) => {
+      expect(() => parseTables(entry, "k")).toThrow(/DB2_TABLES: (expected SCHEMA\.TABLE|schema|table)/);
+    },
+  );
+
+  it("takes _ $ # in the short form, and anything else through the JSON form, exactly as written", () => {
+    expect(parseTables("my_s$.t#1", "k")[0]).toMatchObject({ schema: "MY_S$", table: "T#1" });
+    expect(parseTables(JSON.stringify([{ schema: "My Schema", table: "a-b", apiKey: "k" }]))[0]).toMatchObject({
+      schema: "My Schema",
+      table: "a-b",
+    });
+  });
+
   it("gives every table its own key, inline or from a file", () => {
     const raw = JSON.stringify([
       { schema: "S", table: "A", apiKey: "rk_a" },
@@ -60,7 +75,7 @@ describe("parseTables", () => {
     ["", "at least one table"],
     ["orders", "expected SCHEMA.TABLE"],
     ["a.b.c", "expected SCHEMA.TABLE"],
-    ['s."x', "invalid table"],
+    ['s."x', "is not valid in the SCHEMA.TABLE form"],
     ["[", "not valid JSON"],
     ["[null]", "invalid schema"],
     ['[{"schema":"s","table":"t","keyColumns":[]}]', "non-empty array"],
@@ -71,7 +86,7 @@ describe("parseTables", () => {
     ['[{"schema":"s","table":"t","apiKey":5}]', "invalid apiKey"],
     ['[{"schema":"s","table":"t","apiKey":" "}]', "empty API key"],
     ["s.t,s.t", "twice"],
-    [`s.${"x".repeat(129)}`, "invalid table"],
+    [`s.${"x".repeat(129)}`, "is not valid in the SCHEMA.TABLE form"],
   ])("rejects %s", (raw, message) => {
     expect(() => parseTables(raw, "k")).toThrow(message);
   });

@@ -1,3 +1,9 @@
+// The Db2 CLI driver reads its client code page from the real process
+// environment. Jest gives every test file its own copy of process.env, and a
+// write to that copy never reaches the driver, so it is set here, in the
+// process that starts the workers (the agent itself sets it in db2.ts).
+process.env.DB2CODEPAGE = "1208";
+
 /** @type {import('jest').Config} */
 module.exports = {
   preset: "ts-jest",

@@ -1,0 +1,70 @@
+-- ROOTKey Db2 connector — least-privilege database user.
+--
+-- Needed for both capture modes (CAPTURE_MODE=scan and CAPTURE_MODE=rowchange):
+-- this is the user that reads the rows. Neither mode needs any other
+-- privilege, and neither changes anything in your database: no trigger, no
+-- table, no column, no log reader. (rowchange needs a ROW CHANGE TIMESTAMP
+-- column on the table; that column is part of the table's design and is
+-- described in the README, it is not something this script adds.)
+--
+-- Run as a user with SECADM or DBADM (for example the instance owner),
+-- connected to the database that holds the tables:
+--
+--   db2 connect to APPDB
+--   db2 -tvf create-connector-user.sql
+--
+-- Replace the user name and the table list before running.
+--
+-- Db2 for Linux, UNIX and Windows has no CREATE USER. A user is an account of
+-- the operating system, or of the LDAP / Kerberos / other security plug-in the
+-- instance authenticates with. Create that account first, for example on
+-- Linux (the password is then checked against it):
+--
+--   useradd --no-create-home --shell /usr/sbin/nologin rootkey_connector
+--   passwd rootkey_connector
+--
+-- Db2 upper-cases an authorization ID that is not quoted, so this user is
+-- ROOTKEY_CONNECTOR inside Db2 and DB2_USER=rootkey_connector connects as it.
+--
+-- What the user can do after this script:
+--   * connect to this one database;
+--   * read the tables granted below — nothing else.
+-- It owns no objects, cannot write, and cannot create anything.
+--
+-- The agent reads the table definitions (columns, types, primary key) from the
+-- SYSCAT catalog views. Db2 lets every user read those unless the database was
+-- created with the RESTRICTIVE option; on such a database also run
+--
+--   GRANT SELECT ON SYSCAT.TABLES  TO USER rootkey_connector;
+--   GRANT SELECT ON SYSCAT.COLUMNS TO USER rootkey_connector;
+--
+-- Tested on Db2 LUW 12.1 with the connector user holding exactly the two
+-- grants below: both capture modes work, and a table that was not granted is
+-- reported by the agent as "no SELECT privilege".
+
+GRANT CONNECT ON DATABASE TO USER rootkey_connector;
+
+-- One SELECT per table listed in DB2_TABLES.
+GRANT SELECT ON TABLE APP.ORDERS TO USER rootkey_connector;
+-- GRANT SELECT ON TABLE APP.INVOICES TO USER rootkey_connector;
+
+-- Db2 LUW cannot grant SELECT on some columns of a table (column-level
+-- privileges exist for UPDATE and REFERENCES only), so the user can read every
+-- column of a table it was granted. What the agent sends is decided by
+-- excludeColumns in DB2_TABLES: an excluded column is never read by the agent,
+-- it is not even named in its queries. If the user must be unable to read a
+-- column at all, give it a view that leaves the column out — but a view cannot
+-- be protected by the agent (it has no stable row identity); protect the table
+-- instead and keep the column out with excludeColumns.
+--
+-- Row and column access control (RCAC) and label-based access control (LBAC):
+-- if the tables have row permissions or labels, the user sees only the rows it
+-- is allowed to see, and the agent takes the other rows for absent. Either
+-- give the user the rights to see every row, or expect the agent to report
+-- the rows it cannot see as deleted (the mass-delete valve holds back a large
+-- number of them).
+--
+-- Removing it all:
+--
+--   REVOKE SELECT ON TABLE APP.ORDERS FROM USER rootkey_connector;
+--   REVOKE CONNECT ON DATABASE FROM USER rootkey_connector;

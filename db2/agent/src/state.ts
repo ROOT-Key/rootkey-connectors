@@ -15,8 +15,8 @@ export interface TableState {
   // Set when the last full scan held deletions back (mass-delete valve): the
   // MAX_DELETE_PERCENT that was in force.
   deletesHeld?: number;
-  // rowchange mode: the highest ROW CHANGE TIMESTAMP (text) the last
-  // completed read saw. Incremental reads start a little before it.
+  // rowchange mode: the server's CURRENT TIMESTAMP (text) at the start of the
+  // last read that completed. Incremental reads start a little before it.
   watermark?: string;
 }
 

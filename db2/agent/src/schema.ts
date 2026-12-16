@@ -130,7 +130,8 @@ export function isReservedName(column: string): boolean {
 }
 
 function quote(identifier: string): string {
-  return `"${identifier}"`;
+  // A double quote inside a name is written twice.
+  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 // --- Rendering -------------------------------------------------------------
@@ -161,6 +162,29 @@ export function normalizeDecimal(text: string): string {
   const sign = m[1] === "-" ? "-" : "";
   const whole = m[2] === "" ? "0" : m[2];
   return m[3] ? `${sign}${whole}.${m[3]}` : `${sign}${whole}`;
+}
+
+/**
+ * DOUBLE as the shortest text that reads back as the same double. The 17
+ * digits the database is asked for (so that a change in the last bit is seen)
+ * are only needed to tell values apart; 0.1 is delivered as 0.1, not as
+ * 0.10000000000000001. Nothing is lost: both spellings are the same number.
+ */
+export function normalizeDouble(text: string): string {
+  const n = Number(text);
+  return Number.isFinite(n) ? String(n) : text;
+}
+
+/** REAL (4 bytes) as the shortest text that reads back as the same REAL. */
+export function normalizeReal(text: string): string {
+  const n = Number(text);
+  if (!Number.isFinite(n)) return text;
+  const single = Math.fround(n);
+  for (let digits = 1; digits <= 9; digits++) {
+    const candidate = Number(single.toPrecision(digits));
+    if (Math.fround(candidate) === single) return String(candidate);
+  }
+  return String(single);
 }
 
 const TRAILING_BLANKS = / +$/;
@@ -283,7 +307,13 @@ function planColumn(col: ColumnMeta): PlannedColumn | undefined {
     // CAST(double AS VARCHAR) keeps 15 digits, so 0.1+0.2 and 0.3 read the
     // same and a change in the last bits would go unseen. Through DECFLOAT(34)
     // the value comes out with 17.
-    return simple(col.name, type, "number", `CAST(CAST(${ref} AS DECFLOAT(34)) AS VARCHAR(60))`, normalizeDecimal);
+    return simple(
+      col.name,
+      type,
+      "number",
+      `CAST(CAST(${ref} AS DECFLOAT(34)) AS VARCHAR(60))`,
+      t === "REAL" ? normalizeReal : normalizeDouble,
+    );
   }
   if (CHARACTER_TYPES.has(t)) {
     if (col.bitData) return binaryColumn(col.name, type, ref);

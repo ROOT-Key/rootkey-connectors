@@ -23,7 +23,8 @@ export interface Platform {
 }
 
 function quote(identifier: string): string {
-  return `"${identifier}"`;
+  // A double quote inside a name is written twice.
+  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 function text(cell: Cell | undefined): string {
