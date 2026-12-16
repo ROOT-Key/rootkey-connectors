@@ -24,10 +24,24 @@ FROM node:22-bookworm-slim
 # locale, a container has none, and without this every non-ASCII character is
 # silently corrupted. The agent sets it too and refuses to run if the code page
 # is wrong; it is repeated here so that it is visible.
+#
+# LD_LIBRARY_PATH points at IBM's driver libraries: in this image the dynamic
+# loader did not find libdb2.so.1 from the add-on's own RUNPATH (tested), and
+# IBM's installation notes ask for this variable.
 ENV NODE_ENV=production \
     STATE_DIR=/var/lib/rootkey-db2 \
-    DB2CODEPAGE=1208
+    DB2CODEPAGE=1208 \
+    LD_LIBRARY_PATH=/app/node_modules/ibm_db/installer/clidriver/lib
 WORKDIR /app
+
+# IBM's libdb2 links libxml2, which node:22-bookworm-slim does not have: without
+# it `require("ibm_db")` fails with ERR_DLOPEN_FAILED (libxml2.so.2: cannot open
+# shared object file). Found by running the image; everything else the driver
+# loads (libpam, libstdc++, libcrypt) is in the base image.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libxml2 \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
