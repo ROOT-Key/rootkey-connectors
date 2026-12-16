@@ -34,6 +34,9 @@ jobs:
           - name: oracle agent
             slug: oracle-agent
             path: oracle/agent
+          - name: db2 agent
+            slug: db2-agent
+            path: db2/agent
 
     defaults:
       run:
