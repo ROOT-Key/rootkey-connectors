@@ -115,7 +115,7 @@ The valve applies to deletions *inferred* by a full scan — every cycle in `sca
 ## Reliability model
 
 - **At-least-once, no gaps.** If anything fails — database unreachable, API down, agent killed mid-cycle — nothing is confirmed and the next cycle starts from the same place. Rows already delivered are skipped by their hash.
-- **Idempotency.** Every upsert carries its content `hash`; the API treats one whose key and hash equal the latest live version as a no-op, and a delete of a key that is unknown or already deleted as a no-op. Replaying a batch — after a crash between the API's answer and the local commit — changes nothing.
+- **Idempotency.** The API identifies a record by its key and decides for itself whether an upsert changes anything: it hashes the sanitised `data` it received and compares that with the latest live version of the key. Equal means `unchanged` (a no-op); different means a new version. The `hash` the agent sends is not what the API compares. A delete of a key that is unknown or already deleted is a no-op. Replaying a batch — after a crash between the API's answer and the local commit — changes nothing.
 - **Transient failures** (network, 408/425/429/5xx — 429 is the organisation's quota) are retried with exponential backoff, then left for the next cycle.
 - **A rejected record does not block the table.** On a 400 for a batch, the agent splits the batch until it isolates the record the API will not take, delivers the rest, and writes the rejected one to the dead-letter file. (The API applies a request all or nothing: a request with a record it refuses applies none of its records, so no half-applied batch is left behind.) It is offered again the next time the row is read — every cycle in `scan` mode; in `logical` mode when the row changes again or a full comparison runs.
 - **A rejected connector stops the cycle.** 401/403/404/410 mean the key is wrong, belongs to a connector of another type, or its ROOTKey table was deleted or paused — every record would fail. Nothing is dead-lettered; the agent logs `rootkey.connector.fatal` and tries again next cycle.
@@ -293,7 +293,7 @@ Content-Type: application/json
 | `source` | Where the records come from. The ROOTKey table is determined by the API key, not by this. |
 | `operation` | `upsert` — store this row as a new record, or as a new version of the record with this key. `delete` — mark the record with this key deleted (`deletedAt`); its history stays and it can be restored. |
 | `key` | The primary-key value. A single-column key is its plain value (`"1042"`); a composite key is a JSON array in key-column order (`"[\"A-1\",2]"`). ROOTKey versions a record by this string. |
-| `hash` | Upserts only. SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. Doubles as the idempotency key. |
+| `hash` | Upserts only. SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. The agent uses it for its own local comparison and writes it in the dead-letter file. The API accepts the field but does not read it: it decides `unchanged` from its own hash of `data`. |
 | `scn` | A WAL position (LSN) in PostgreSQL's text form, e.g. `"16/B374D848"`. `logical` mode: the position of the change that made the agent read the row (or find it gone). Full scans: the server's WAL position when the scan started. It orders versions approximately; it is not the exact commit position of the version. |
 | `data` | Upserts only. The row: a flat object whose values are strings, numbers, booleans or `null`. |
 
@@ -301,7 +301,7 @@ A batch holds at most 100 records and is applied in array order. What the agent 
 
 | Response | Agent behaviour |
 |---|---|
-| `200` (any `2xx`) | The whole batch was applied. The body lists one result per record, in order, with status `created`, `versioned`, `unchanged`, `deleted` or `not_found` — which the agent does not need: an upsert whose key and hash equal the latest live version is a no-op (`unchanged`), and so is a delete of an unknown or already deleted key (`not_found`). |
+| `200` (any `2xx`) | The whole batch was applied. The body lists one result per record, in order, with status `created`, `versioned`, `unchanged`, `deleted` or `not_found` — which the agent does not need: an upsert whose `data` equal the latest live version of that key (the API compares its own hash of the sanitised data) is a no-op (`unchanged`), and so is a delete of an unknown or already deleted key (`not_found`). |
 | `401`, `403`, `404`, `410` | The connector is refused: wrong key, a key of a connector that is not a PostgreSQL connector (403), wrong endpoint, or its ROOTKey table deleted or paused (410). Stop the cycle, retry next cycle. Never dead-lettered. |
 | `408`, `425`, `429`, `5xx` | Retry with backoff. `429` means the organisation's quota is exceeded. |
 | `400`, any other `4xx` | A record is unacceptable. The API applies a request all or nothing, so none of the batch was applied. The batch is split and re-posted until the record is isolated, which is then dead-lettered. |
