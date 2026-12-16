@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as path from "path";
 import { RefusedError } from "./errors";
 
 export type CaptureMode = "scan" | "rowchange";
@@ -25,8 +26,10 @@ export interface ConnectionConfig {
   database: string;
   user: string;
   password: string;
-  // TLS (SECURITY=SSL). `certFile` is the server certificate (PEM) the Db2
-  // client verifies the server with.
+  // TLS (SECURITY=SSL), on unless DB2_SSL=false. The Db2 client always
+  // verifies the server certificate and that it names `host`; `certFile` is
+  // the PEM file (the CA, or the server certificate itself) it verifies with,
+  // and without it the driver's own default trust applies.
   ssl: boolean;
   certFile?: string;
   platform: PlatformChoice;
@@ -93,9 +96,10 @@ function intEnv(env: Env, name: string, fallback: number, min: number, max: numb
   return value;
 }
 
-function boolEnv(env: Env, name: string): boolean {
+function boolEnv(env: Env, name: string, whenUnset = false): boolean {
   const raw = (env[name] ?? "").trim().toLowerCase();
-  if (raw === "" || raw === "false") return false;
+  if (raw === "") return whenUnset;
+  if (raw === "false") return false;
   if (raw === "true") return true;
   throw new Error(`${name} must be "true" or "false", got "${env[name]}"`);
 }
@@ -254,6 +258,10 @@ function connectionValue(env: Env, name: string): string {
 // setting that quietly turns into a plain-text connection is the failure to
 // avoid, so everything that can be checked before connecting is checked here.
 function checkCertFile(file: string): void {
+  // The path goes into the ';'-separated connection string.
+  if (/[;\0\r\n]/.test(file)) {
+    throw new Error("DB2_SSL_CERT_FILE must not contain ';' or a line break: the Db2 CLI connection string cannot carry it");
+  }
   let text: string;
   try {
     text = fs.readFileSync(file, "utf-8");
@@ -292,15 +300,18 @@ export function loadConfig(env: Env = process.env): Config {
     throw new Error(`DB2_PLATFORM must be "auto", "LUW" or "ZOS", got "${env.DB2_PLATFORM}"`);
   }
 
-  const ssl = boolEnv(env, "DB2_SSL");
-  const certFile = env.DB2_SSL_CERT_FILE?.trim() || undefined;
-  if (certFile && !ssl) {
+  // TLS is the default. Turning it off is an explicit choice that main.ts
+  // announces at every start (see startupWarnings).
+  const ssl = boolEnv(env, "DB2_SSL", true);
+  const certFileRaw = env.DB2_SSL_CERT_FILE?.trim() || undefined;
+  if (certFileRaw && !ssl) {
     throw new Error(
-      "DB2_SSL_CERT_FILE is set but DB2_SSL is not \"true\": the connection would be unencrypted. " +
-        "Set DB2_SSL=true, or remove DB2_SSL_CERT_FILE.",
+      "DB2_SSL_CERT_FILE is set but DB2_SSL=false: the connection would be unencrypted and the certificate ignored. " +
+        "Remove DB2_SSL=false, or remove DB2_SSL_CERT_FILE.",
     );
   }
-  if (certFile) checkCertFile(certFile);
+  if (certFileRaw) checkCertFile(certFileRaw);
+  const certFile = certFileRaw ? path.resolve(certFileRaw) : undefined;
 
   const password = readSecret(env, "DB2_PASSWORD", true)!;
   // The Db2 CLI takes the password inside a ';'-separated connection string and
@@ -348,4 +359,21 @@ export function loadConfig(env: Env = process.env): Config {
     scanMaxRowsPerSecond: intEnv(env, "SCAN_MAX_ROWS_PER_SECOND", 0, 0, 10_000_000),
     stateDir: (env.STATE_DIR ?? "/var/lib/rootkey-db2").trim(),
   };
+}
+
+/**
+ * Lines the agent logs once at every start, before it connects. Today there is
+ * one: TLS switched off. It is a warning per start, not per cycle, and it is not
+ * silenced by anything but turning TLS back on.
+ */
+export function startupWarnings(cfg: Config): string[] {
+  const warnings: string[] = [];
+  if (!cfg.db2.ssl) {
+    warnings.push(
+      `rootkey.db2.tls_disabled: host=${cfg.db2.host} port=${cfg.db2.port} ` +
+        "reason=\"DB2_SSL=false: the rows read from Db2 and the database password cross the network unencrypted " +
+        "and the server is not authenticated; set DB2_SSL=true (the default) unless this link is already protected\"",
+    );
+  }
+  return warnings;
 }

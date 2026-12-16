@@ -10,10 +10,11 @@
  * (TESTDB), DB2_TEST_USER (db2inst1; needs DBADM, the tests create and drop a
  * schema of their own), DB2_TEST_RESTRICTED_USER / DB2_TEST_RESTRICTED_PASSWORD
  * (an operating-system user with CONNECT only, for the privilege tests).
+ * The TLS tests also need DB2_TEST_TLS_PORT and DB2_TEST_TLS_CA, see "TLS" below.
  *
  * Every test works in one schema it creates (RKIT_<random>) and drops at the end.
  */
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -67,6 +68,12 @@ function skipReason(): string | undefined {
   if (probe.status !== 0) return `no Db2 server answers on ${HOST}:${PORT}`;
   return undefined;
 }
+
+const TLS_PORT = Number(process.env.DB2_TEST_TLS_PORT ?? 0);
+const TLS_CA = process.env.DB2_TEST_TLS_CA;
+const TLS_WRONG_HOST = process.env.DB2_TEST_TLS_WRONG_HOST;
+const TLS_SKIP =
+  TLS_PORT && TLS_CA ? undefined : "set DB2_TEST_TLS_PORT and DB2_TEST_TLS_CA (a server with a TLS listener) to run the TLS tests";
 
 const SKIP = skipReason();
 const suite = SKIP ? describe.skip : describe;
@@ -279,20 +286,178 @@ suite(`Db2 integration${SKIP ? ` (skipped: ${SKIP})` : ""}`, () => {
       expect(rows[0].record.data).toEqual({ ID: 1, V: "héllo € 日本 😀" });
     });
 
-    it("a TLS logon to a port that does not speak TLS never answers; the agent's deadline turns that into an error (and, by default, ends the process)", async () => {
+    it("a TLS logon to a port that does not speak TLS is refused in seconds by the preflight, with the likely cause, and the driver is never called", async () => {
+      // Without the preflight the CLI blocks in its logon call for ever on this
+      // (see the next test). The default preflight waits 10 seconds.
+      const started = Date.now();
+      const err = await openSource({ ...conn, ssl: true }).then(
+        () => undefined,
+        (e: unknown) => e as Error,
+      );
+      expect(err).toBeInstanceOf(RefusedError);
+      expect(err?.message).toMatch(/did not complete a TLS handshake.*most likely a plain-text Db2 port.*SSL_SVCENAME/);
+      expect(Date.now() - started).toBeLessThan(15_000);
+    }, 30_000);
+
+    it("without the preflight, a TLS logon to a plain port never answers; the agent's deadline turns that into an error (and, by default, ends the process)", async () => {
       // The driver blocks on this without end (no keyword helps), and the blocked
       // thread keeps the test process from exiting: run this file with --forceExit.
       const onHung = jest.fn();
       const started = Date.now();
-      await expect(openSource({ ...conn, ssl: true }, { connectTimeoutMs: 3000, onHung })).rejects.toThrow(
-        /did not finish within 3 s.*TLS port/,
-      );
+      await expect(
+        openSource({ ...conn, ssl: true }, { connectTimeoutMs: 3000, onHung, tlsPreflight: async () => undefined }),
+      ).rejects.toThrow(/did not finish within 3 s.*TLS port/);
       expect(Date.now() - started).toBeGreaterThanOrEqual(2900);
       expect(onHung).toHaveBeenCalledTimes(1);
     }, 30_000);
 
     it("refuses a wrong password at connect", async () => {
       await expect(openSource({ ...conn, password: "definitely-wrong" })).rejects.toThrow(/SQL30082N|password|authentic/i);
+    });
+  });
+
+  // --------------------------------------------------------------------- TLS
+  //
+  // Needs a server with a TLS listener: DB2_TEST_TLS_PORT, and DB2_TEST_TLS_CA
+  // (the PEM file of the CA that signed its certificate, which must name
+  // DB2_TEST_HOST). Optional: DB2_TEST_TLS_WRONG_HOST, an address of the same
+  // server that the certificate does not name (127.0.0.2 when the host is
+  // localhost). README -> "Development" says how the test server was set up.
+
+  describe(TLS_SKIP ? `TLS (skipped: ${TLS_SKIP})` : "TLS", () => {
+    const tlsIt = TLS_SKIP ? it.skip : it;
+    const tlsConn = (extra: Partial<ConnectionConfig> = {}): ConnectionConfig => ({
+      ...conn,
+      port: TLS_PORT,
+      ssl: true,
+      certFile: TLS_CA,
+      ...extra,
+    });
+    const refusal = async (cfg: ConnectionConfig): Promise<string> => {
+      const started = Date.now();
+      try {
+        const db = await openSource(cfg);
+        opened.push(db);
+      } catch (err) {
+        expect(Date.now() - started).toBeLessThan(30_000);
+        return (err as Error).message;
+      }
+      throw new Error("the connection was accepted");
+    };
+
+    tlsIt("connects with the certificate verified, and reads through it", async () => {
+      const db = await openSource(tlsConn());
+      opened.push(db);
+      expect(db.platform.name).toBe("LUW");
+      expect(await db.databaseName()).toBe(DATABASE);
+      await sql("CREATE TABLE TLSREAD (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(20))");
+      await sql("INSERT INTO TLSREAD VALUES (1, 'über'), (2, 'b')");
+      const rows = await readAll(db, await planFor(db, "TLSREAD"));
+      expect(rows.map((r) => r.record.data)).toEqual([
+        { ID: 1, V: "über" },
+        { ID: 2, V: "b" },
+      ]);
+    });
+
+    tlsIt("really is encrypted: a value the query returns is on the wire in clear text with DB2_SSL=false and not with TLS on", async () => {
+      // A recording TCP proxy in front of the server. The certificate must name
+      // 127.0.0.1 (the address the driver dials), see "TLS" above.
+      const marker = "WIRE-MARKER-3f9a1c7e";
+      await sql("CREATE TABLE WIRE (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(40))");
+      await sql("INSERT INTO WIRE VALUES (1, ?)", [marker]);
+      // The proxy runs in a child process: the driver may block this process's
+      // event loop during a logon, and a proxy in here would then never answer.
+      const proxyScript = `
+        const net = require("net");
+        const [host, target] = [process.argv[1], Number(process.argv[2])];
+        let bytes = 0; const chunks = [];
+        const server = net.createServer((client) => {
+          const up = net.connect({ host, port: target });
+          client.on("data", (d) => chunks.push(d)); up.on("data", (d) => chunks.push(d));
+          client.pipe(up); up.pipe(client);
+          client.on("error", () => {}); up.on("error", () => {});
+          client.on("close", () => up.destroy()); up.on("close", () => client.destroy());
+        });
+        server.listen(0, "127.0.0.1", () => console.log(server.address().port));
+        process.stdin.on("data", () => { process.stdout.write(Buffer.concat(chunks).toString("hex") + "\\n"); process.exit(0); });
+      `;
+      const through = async (target: number, cfg: Partial<ConnectionConfig>): Promise<Buffer> => {
+        const child = spawn(process.execPath, ["-e", proxyScript, HOST, String(target)], { stdio: ["pipe", "pipe", "inherit"] });
+        let out = "";
+        child.stdout.on("data", (d) => (out += d));
+        const proxyPort = await new Promise<number>((resolve) => {
+          const t = setInterval(() => {
+            if (out.includes("\n")) {
+              clearInterval(t);
+              resolve(Number(out.trim()));
+            }
+          }, 20);
+        });
+        out = "";
+        try {
+          const db = await openSource({ ...conn, host: "127.0.0.1", port: proxyPort, ...cfg });
+          try {
+            const rows = await readAll(db, await planFor(db, "WIRE"));
+            expect(rows.map((r) => r.record.data)).toEqual([{ ID: 1, V: marker }]);
+          } finally {
+            await db.close();
+          }
+        } finally {
+          const done = new Promise<void>((resolve) => child.on("close", () => resolve()));
+          child.stdin.write("x");
+          await done;
+        }
+        return Buffer.from(out.trim(), "hex");
+      };
+      const clear = await through(PORT, { ssl: false });
+      expect(clear.includes(Buffer.from(marker))).toBe(true);
+      const encrypted = await through(TLS_PORT, { ssl: true, certFile: TLS_CA });
+      expect(encrypted.length).toBeGreaterThan(1000);
+      expect(encrypted.includes(Buffer.from(marker))).toBe(false);
+      expect(encrypted.includes(Buffer.from(conn.user))).toBe(false);
+    }, 90_000);
+
+    tlsIt("refuses a server whose certificate is not signed by the CA it was given", async () => {
+      const dirRogue = fs.mkdtempSync(path.join(os.tmpdir(), "rk-rogue-"));
+      try {
+        const made = spawnSync(
+          "openssl",
+          ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dirRogue, "k"), "-out", path.join(dirRogue, "other-ca.pem"), "-days", "1", "-subj", "/CN=Some Other CA"],
+          { stdio: "ignore" },
+        );
+        if (made.status !== 0) throw new Error("the openssl command is needed for this test");
+        const message = await refusal(tlsConn({ certFile: path.join(dirRogue, "other-ca.pem") }));
+        expect(message).toMatch(/not signed by a certificate authority the client trusts/);
+        expect(message).toContain("SQL30081N");
+      } finally {
+        fs.rmSync(dirRogue, { recursive: true, force: true });
+      }
+    }, 60_000);
+
+    tlsIt("with no certificate file the driver's own default trust applies, and a private CA is refused (never a fall back to plain text)", async () => {
+      const message = await refusal(tlsConn({ certFile: undefined }));
+      expect(message).toMatch(/not signed by a certificate authority the client trusts.*DB2_SSL_CERT_FILE is not set/);
+    }, 60_000);
+
+    (TLS_SKIP || !TLS_WRONG_HOST ? it.skip : it)(
+      `refuses a certificate that does not name the host dialled (${TLS_WRONG_HOST ?? "DB2_TEST_TLS_WRONG_HOST unset"})`,
+      async () => {
+        const message = await refusal(tlsConn({ host: TLS_WRONG_HOST ?? "" }));
+        expect(message).toMatch(/does not name "/);
+        expect(message).toContain("SQL20576N");
+      },
+      60_000,
+    );
+
+    tlsIt("a plain-text logon to the TLS port fails in seconds instead of hanging", async () => {
+      const message = await refusal({ ...conn, port: TLS_PORT, ssl: false });
+      expect(message).toMatch(/SQL30081N/);
+    }, 60_000);
+
+    tlsIt("the explicit opt-out (DB2_SSL=false) still works on the plain port, with no TLS keyword in the connection string", async () => {
+      expect(connectionString({ ...conn, ssl: false })).not.toMatch(/SSL|SECURITY/);
+      const db = await source();
+      expect(await db.databaseName()).toBe(DATABASE);
     });
   });
 

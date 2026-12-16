@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { loadConfig, parseTables } from "./config";
+import { loadConfig, parseTables, startupWarnings } from "./config";
 import { RefusedError } from "./errors";
 
 const BASE = {
@@ -114,7 +114,7 @@ describe("loadConfig", () => {
         database: "BANKDB",
         user: "rkconn",
         password: "pw",
-        ssl: false,
+        ssl: true,
         certFile: undefined,
         platform: "auto",
       },
@@ -257,15 +257,44 @@ describe("TLS settings", () => {
     expect(cfg.db2).toMatchObject({ ssl: true, certFile: file });
   });
 
-  it("allows TLS without a certificate file (the client's own trust store)", () => {
+  it("allows TLS without a certificate file (the driver's own default trust applies)", () => {
     expect(loadConfig({ ...BASE, DB2_SSL: "TRUE" }).db2).toMatchObject({ ssl: true, certFile: undefined });
   });
 
-  it("refuses a certificate file without DB2_SSL, which would be a plain-text connection", () => {
+  it("is on when DB2_SSL is unset, empty or blank", () => {
+    expect(loadConfig(BASE).db2.ssl).toBe(true);
+    expect(loadConfig({ ...BASE, DB2_SSL: "" }).db2.ssl).toBe(true);
+    expect(loadConfig({ ...BASE, DB2_SSL: "  " }).db2.ssl).toBe(true);
+  });
+
+  it("is turned off only by an explicit false, in any case", () => {
+    expect(loadConfig({ ...BASE, DB2_SSL: "false" }).db2.ssl).toBe(false);
+    expect(loadConfig({ ...BASE, DB2_SSL: " FALSE " }).db2.ssl).toBe(false);
+  });
+
+  it("does not read 0, no, off or disable as false: a typo must not switch TLS off", () => {
+    for (const v of ["0", "no", "off", "disable", "disabled", "none"]) {
+      expect(() => loadConfig({ ...BASE, DB2_SSL: v })).toThrow('DB2_SSL must be "true" or "false"');
+    }
+  });
+
+  it("refuses a certificate file with DB2_SSL=false, which would ignore it and send clear text", () => {
     const file = path.join(dir, "server.pem");
     fs.writeFileSync(file, CERT);
-    expect(() => loadConfig({ ...BASE, DB2_SSL_CERT_FILE: file })).toThrow("the connection would be unencrypted");
-    expect(() => loadConfig({ ...BASE, DB2_SSL: "false", DB2_SSL_CERT_FILE: file })).toThrow("would be unencrypted");
+    expect(() => loadConfig({ ...BASE, DB2_SSL: "false", DB2_SSL_CERT_FILE: file })).toThrow("DB2_SSL=false");
+  });
+
+  it("makes a relative certificate path absolute", () => {
+    const file = path.join(dir, "server.pem");
+    fs.writeFileSync(file, CERT);
+    const cfg = loadConfig({ ...BASE, DB2_SSL_CERT_FILE: path.relative(process.cwd(), file) });
+    expect(cfg.db2.certFile).toBe(file);
+  });
+
+  it("refuses a certificate path the connection string cannot carry", () => {
+    const file = path.join(dir, "a;b.pem");
+    fs.writeFileSync(file, CERT);
+    expect(() => loadConfig({ ...BASE, DB2_SSL_CERT_FILE: file })).toThrow("must not contain ';'");
   });
 
   it("refuses a missing file and a file that is not a PEM certificate", () => {
@@ -273,5 +302,19 @@ describe("TLS settings", () => {
     const junk = path.join(dir, "junk.pem");
     fs.writeFileSync(junk, "not a certificate");
     expect(() => loadConfig({ ...BASE, DB2_SSL: "true", DB2_SSL_CERT_FILE: junk })).toThrow("does not contain a PEM certificate");
+  });
+});
+
+describe("startupWarnings", () => {
+  it("is silent with TLS on, which is the default", () => {
+    expect(startupWarnings(loadConfig(BASE))).toEqual([]);
+  });
+
+  it("names the opt-out, the host and the consequence, once per start", () => {
+    const warnings = startupWarnings(loadConfig({ ...BASE, DB2_SSL: "false", DB2_PORT: "50000", DB2_PASSWORD: "s3cret-xyz" }));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/^rootkey\.db2\.tls_disabled: host=db\.example\.com port=50000 /);
+    expect(warnings[0]).toContain("password cross the network unencrypted");
+    expect(warnings[0]).not.toContain("s3cret-xyz");
   });
 });

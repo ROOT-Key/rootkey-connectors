@@ -1,6 +1,7 @@
 import type { ConnectionConfig } from "./config";
 import { RefusedError } from "./errors";
 import { CatalogConnection, Platform, resolvePlatform } from "./platform";
+import { explainTlsError, tlsPreflight } from "./tls";
 import { Cell, pageParams, pageSql, PageRequest, ScanPlan, TableMeta } from "./schema";
 
 // The part of the database the sync logic depends on. Kept as an interface so
@@ -52,6 +53,12 @@ export function connectionString(cfg: ConnectionConfig): string {
   if (cfg.ssl) {
     parts.push("SECURITY=SSL");
     if (cfg.certFile) parts.push(`SSLServerCertificate=${cfg.certFile}`);
+    // The client checks that the certificate names the host it dialled. The
+    // driver does so by default (tested on 12.1.6, a connection to an address
+    // the certificate does not list is refused); stated here so that it does not
+    // depend on a default, and an old driver that lacks the keyword is the one
+    // thing to check (README, "What was verified").
+    parts.push("SSLClientHostnameValidation=BASIC");
   }
   return `${parts.join(";")};`;
 }
@@ -81,6 +88,8 @@ function asCell(value: unknown): Cell {
 }
 
 export interface OpenOptions {
+  // Overrides the TLS preflight (tests).
+  tlsPreflight?: (host: string, port: number) => Promise<void>;
   // How long the logon may take in all, TLS handshake included. The driver's
   // own connectTimeout covers only the TCP connect.
   connectTimeoutMs?: number;
@@ -115,7 +124,7 @@ function openWithDeadline(open: () => Promise<Connection>, timeoutMs: number, on
   return new Promise<Connection>((resolve, reject) => {
     const message =
       `the Db2 logon did not finish within ${Math.round(timeoutMs / 1000)} s (the server accepts the connection but does not answer; ` +
-      `for DB2_SSL=true check that the port is a TLS port)`;
+      `with DB2_SSL on check that the port is a TLS port)`;
     const timer = setTimeout(() => {
       onHung(message);
       reject(new Error(message));
@@ -134,12 +143,17 @@ function openWithDeadline(open: () => Promise<Connection>, timeoutMs: number, on
 }
 
 export async function openSource(cfg: ConnectionConfig, options: OpenOptions = {}): Promise<SourceDb> {
+  if (cfg.ssl) await (options.tlsPreflight ?? tlsPreflight)(cfg.host, cfg.port);
   const connection = await openWithDeadline(
     () =>
-      loadDriver().open(connectionString(cfg), {
-        fetchMode: FETCH_ARRAY,
-        connectTimeout: 30,
-      }),
+      loadDriver()
+        .open(connectionString(cfg), {
+          fetchMode: FETCH_ARRAY,
+          connectTimeout: 30,
+        })
+        .catch((err: unknown) => {
+          throw explainTlsError(err, cfg);
+        }),
     options.connectTimeoutMs ?? 90_000,
     options.onHung ?? endProcess,
   );

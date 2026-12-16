@@ -1,4 +1,4 @@
-import { loadConfig } from "./config";
+import { loadConfig, startupWarnings } from "./config";
 import { openSource } from "./db2";
 import { RefusedError } from "./errors";
 import { preflight, runForever } from "./index";
@@ -23,9 +23,11 @@ async function main(): Promise<void> {
   const tables = cfg.tables.map((t) => `${t.schema}.${t.table}`).join(", ");
   console.log(
     `ROOTKey Db2 connector started: tables=[${tables}] capture=${cfg.captureMode} ` +
-      `poll=${cfg.pollIntervalSeconds}s platform=${cfg.db2.platform} ` +
+      `poll=${cfg.pollIntervalSeconds}s platform=${cfg.db2.platform} tls=${cfg.db2.ssl ? "on" : "OFF"} ` +
       `scan_max_rows_per_second=${cfg.scanMaxRowsPerSecond || "unlimited"} api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}`,
   );
+
+  for (const warning of startupWarnings(cfg)) console.warn(warning);
 
   const deps = {
     openSource: () => openSource(cfg.db2),
