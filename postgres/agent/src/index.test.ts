@@ -3,7 +3,17 @@ import * as os from "os";
 import * as path from "path";
 import type { Config } from "./config";
 import { FatalError } from "./errors";
-import { Deps, EVENT_CYCLE_FAILED, EVENT_FATAL, EVENT_TABLE_FAILED, runCycle, runForever } from "./index";
+import {
+  Deps,
+  EVENT_CYCLE_FAILED,
+  EVENT_FATAL,
+  EVENT_LAG,
+  EVENT_TABLE_FAILED,
+  lagSeconds,
+  MAX_LAG_SECONDS,
+  runCycle,
+  runForever,
+} from "./index";
 import { StateStore } from "./state";
 import { column, FakeApi, FakeDb, fakeDb, FakeSlot, fakeSlot, FakeTable, quietLog, wal } from "./testkit";
 
@@ -207,6 +217,36 @@ describe("runCycle (logical mode)", () => {
   it("needs a replication connection", async () => {
     expect(await runCycle(logical(), deps({ openSlot: undefined }))).toBe(false);
     expect(out.lines).toEqual([`${EVENT_CYCLE_FAILED}: reason="no replication connection configured"`]);
+  });
+});
+
+describe("lag budget", () => {
+  it("adds the pause to the time a cycle took", () => {
+    expect(lagSeconds(55_000, 60)).toBe(115);
+    expect(lagSeconds(0, 300)).toBe(300);
+  });
+
+  it("warns when a cycle is so long that a change can wait more than the budget, and stays quiet otherwise", async () => {
+    for (const [cycleMs, warns] of [
+      [10_000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000 + 1000, true],
+    ] as const) {
+      const stop = new AbortController();
+      let clock = 0;
+      const warn = jest.fn();
+      const d = deps({
+        log: { log: jest.fn(), warn, error: jest.fn() },
+        now: () => clock,
+        openSource: async () => {
+          clock += cycleMs;
+          setTimeout(() => stop.abort(), 1);
+          return db;
+        },
+      });
+      await runForever(config({ pollIntervalSeconds: 60 }), d, stop.signal);
+      expect(warn.mock.calls.some(([m]) => String(m).startsWith(EVENT_LAG))).toBe(warns);
+    }
   });
 });
 

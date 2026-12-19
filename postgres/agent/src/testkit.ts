@@ -114,6 +114,8 @@ export interface FakeDb extends SourceDb {
   // Whether the fake server has track_commit_timestamp on, and the
   // withCommitTime flag of every page asked for.
   commitTimestamps: boolean;
+  // The planner's row estimate per "schema.table"; none when absent.
+  estimates: Record<string, number>;
   pageRequests: boolean[];
   reads: Array<{ table: string; keys: string[][]; xids: number[]; version?: { commitTime: boolean } }>;
   closed: boolean;
@@ -130,6 +132,7 @@ export function fakeDb(tables: Record<string, FakeTable>): FakeDb {
     },
     pages: 0,
     commitTimestamps: true,
+    estimates: {},
     pageRequests: [],
     reads: [],
     closed: false,
@@ -153,6 +156,9 @@ export function fakeDb(tables: Record<string, FakeTable>): FakeDb {
     },
     async commitTimestampsAvailable() {
       return db.commitTimestamps;
+    },
+    async estimatedRows(schema, table) {
+      return db.estimates[`${schema}.${table}`];
     },
     async scanPage(plan, after, limit, withCommitTime = false) {
       db.pages++;

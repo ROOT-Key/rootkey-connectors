@@ -34,6 +34,20 @@ The agent finds changes in one of two ways. Choose per agent with `CAPTURE_MODE`
 | Full table reads | Every cycle. | First run only — and again after `TRUNCATE`, a change of the table's columns, or a lost slot. |
 | Use it for | Tables up to a few million rows: reference data, configuration, contracts. Databases where nothing may be changed. | Large or busy tables — tens or hundreds of millions of rows — and wherever a change must be reflected within seconds. |
 
+### Choosing a capture mode
+
+The deciding number is how long a change may wait. In both modes it is the pause (`POLL_INTERVAL_SECONDS`, never more than 300 s) plus the length of a cycle, and the cycle is where they differ: `scan` reads every row of every table on every cycle, `logical` only what changed.
+
+| Your situation | Use |
+|---|---|
+| All the tables together hold up to a few million rows (about 10 s of cycle per million rows), and nothing on the server may be changed | `scan` (the default; 60 s pause). Worst-case delay: the pause plus ~10 s per million rows. |
+| More rows than that, or writes you want reflected within seconds | `logical`. A cycle follows the changes, not the table; 10 s pause by default. |
+| PostgreSQL 12 or earlier | `scan` only: `logical` needs 13 or later. Keep the tables few and small enough for the delay you accept. |
+| A hot standby, with no access to the primary | `scan` only: `logical` needs the primary. |
+| You cannot set `wal_level = logical` (a restart), grant `REPLICATION`, or tolerate a replication slot retaining WAL if the agent stops | `scan`. |
+
+The agent never changes mode by itself: `logical` needs things only you can set up (the restart, the role, the publication, and a slot that can fill the disk if the agent stops), and the agent's role is read-only. Instead it tells you: at start, in `scan` mode, it compares the planner's row estimates with the budget and logs `rootkey.postgres.tables_too_large_for_scan` (assuming 45,000 rows read per second, about half of what was measured); and after any cycle that makes a change wait more than five minutes it logs `rootkey.postgres.lag_budget_exceeded` with the slowest tables and what to do. To switch, follow [`sql/create-replication-user.sql`](sql/create-replication-user.sql), set `CAPTURE_MODE=logical` and restart the agent: the first cycle reads every table once, sending only what ROOTKey does not already hold.
+
 Why `scan` has no cheaper incremental step: PostgreSQL keeps no per-row change stamp a reader could ask "what changed since" of. `xmin` is a 32-bit counter that wraps around, cannot be indexed, and says nothing about deleted rows; an `updated_at` column silently loses rows written by a transaction that was still open when the poll ran. Without the WAL the only complete answer is to read the table and compare, so that is what `scan` mode does — honestly, on every cycle. For a 100-million-row table it is the wrong mode: use `logical`.
 
 ### What `logical` mode costs, honestly
@@ -131,7 +145,7 @@ ROOTKey records a version's `createdAt` as the moment **it received** the operat
 
 | Mode and setting | Upserts | Deletes |
 |---|---|---|
-| `scan`, default poll 300 s | up to one poll interval plus the time to read the table: **between 0 and 300 s, 150 s on average** | the same: found by the same pass |
+| `scan`, default poll 60 s | up to one poll interval plus the time to read the table: **between 0 and 60 s plus the cycle (10 s per million rows, see below)** | the same: found by the same pass |
 | `logical`, default poll 10 s | up to one poll interval plus decoding: **between 0 and 10 s, 5 s on average** | the same: read from the WAL |
 
 The poll interval is measured from the end of one cycle to the start of the next, so a cycle that takes long (a large table in `scan` mode) adds its duration to the delay.
@@ -140,7 +154,7 @@ The poll interval is measured from the end of one cycle to the start of the next
 
 | Agent | Records | Mean | Median | 95th percentile | Longest |
 |---|---|---|---|---|---|
-| `scan`, 300 s (default) | 224 | 149.4 s | 150.9 s | 285.5 s | 299.3 s |
+| `scan`, 300 s (the longest allowed; the default is now 60 s) | 224 | 149.4 s | 150.9 s | 285.5 s | 299.3 s |
 | `scan`, 5 s (the minimum) | 236 | 2.35 s | 2.29 s | 4.67 s | 4.96 s |
 | `logical`, 10 s (default) | 237 | 4.95 s | 4.98 s | 9.66 s | 9.98 s |
 | `logical`, 5 s (the minimum) | 243 | 2.50 s | 2.46 s | 4.75 s | 5.02 s |
@@ -148,6 +162,30 @@ The poll interval is measured from the end of one cycle to the start of the next
 The delays are spread evenly between zero and the interval: the mean is about half of it and the longest about all of it. Only upserts were timed; a delete is found by the same cycle and waits for it in the same way. The tables were tiny (a few hundred rows), so a `scan` cycle took milliseconds; on a large table the cycle time is added. The time itself was also checked: in every case it lay within 2 ms of the moment the writing session received the commit's acknowledgement.
 
 **What it does not show — intermediate versions.** Both modes send a row as it is when read, so a row that changes several times between two cycles arrives once. In the same run, a row updated about every 4 s was delivered as **4 versions out of 231 commits with `scan` at 300 s, 182 of 236 with `scan` at 5 s, 94 of 237 with `logical` at 10 s and 186 of 243 with `logical` at 5 s**. The delay above is that of the versions that were delivered; the versions in between never reach ROOTKey, in either mode.
+
+**What it costs — measured with tables of millions of rows.** PostgreSQL 16.15 on one 4-vCPU machine (agent and database on the same host, `fsync = off`, a stand-in for the API that answers at once, rows of about 340 bytes as JSON). Times are for the agent's whole cycle:
+
+| `scan` mode | 1 million rows | 5 million rows |
+|---|---|---|
+| Cycle with nothing changed (read, render, hash, compare) | 10–11 s | 53–56 s |
+| Cycle with ~1,200 changes | 9–10 s | 53 s |
+| First cycle (every row sent) | 13 s | 56 s |
+| Agent CPU during a cycle | one core, ~85–90% of the cycle | one core, ~85–90% of the cycle |
+| What the database serves each cycle | the whole table (188 MB) | the whole table (939 MB) |
+| Agent memory | ~120 MB, flat | ~120 MB, flat |
+| Local state | 126 MB | 623 MB |
+
+The cost is linear — about 11 µs a row — and it is paid every cycle, changed or not. The longest a change waits is the pause plus the cycle: **about 70 s at 1 million rows and about 115 s at 5 million with the default 60 s pause**; at roughly 25 million rows it passes five minutes, and the agent then logs `rootkey.postgres.lag_budget_exceeded`. Reading each row's commit time (`SEND_SOURCE_COMMITTED_AT=true` with `track_commit_timestamp = on`) added about 3% to the cycle. **Use `scan` for tables up to a few million rows; use `logical` beyond that**, where the cost follows the changes, not the table:
+
+| `logical` mode, 5 million rows | Cycle |
+|---|---|
+| Nothing changed | 0.02 s |
+| 1,000 rows changed | 0.07 s |
+| 10,000 rows changed | 0.4 s |
+| 100,000 rows changed | 3 s |
+| First cycle only (every row read once) | 59 s |
+
+And under a steady write load into a 1-million-row table, with a 5 s pause, 90 s and 60 s runs: **2,000 rows changed per second** gave cycles of 0.65 s and a commit-to-delivery delay of 3.2 s median, 5.4 s at the 95th percentile, 5.9 s at most; **10,000 rows per second** (the agent handled about 17,000 rows a second in those cycles) gave cycles of 5.3 s and 8.4 s median, 11.6 s at the 95th percentile, 12.1 s at most.
 
 **The commit time is exact, or it is the time the agent saw the change — never an earlier time.** In `logical` mode the agent reads each changed row together with the transaction that wrote it (`xmin`). The time sent is:
 
@@ -277,7 +315,7 @@ docker compose -f docker-compose.example.yml up -d --build
 | `ROOTKEY_API_URL` | no | `https://api.rootkey.ai` | ROOTKey API base URL. Must use `https://`. |
 | `ROOTKEY_RECORDS_PATH` | no | `/api-v1/connectors/records` | Path of the records endpoint. |
 | `POSTGRES_DATABASE_LABEL` | no | database name | Name of this database as ROOTKey sees it. Set it if two databases share a name. Do not change it afterwards: the local state is filed under it. |
-| `POLL_INTERVAL_SECONDS` | no | `300` (`scan`), `10` (`logical`) | Pause between the end of one cycle and the start of the next (5–86400). In `scan` mode every cycle reads every table. |
+| `POLL_INTERVAL_SECONDS` | no | `60` (`scan`), `10` (`logical`) | Pause between the end of one cycle and the start of the next (5–300: every change waits for it, so it cannot be longer than five minutes). In `scan` mode every cycle reads every table. |
 | `FULL_SCAN_INTERVAL_MINUTES` | no | `0` | `logical` only: how often to compare every row again as a safety net. `0` = never. Not used in `scan` mode, where every cycle is a full comparison. |
 | `MAX_DELETE_PERCENT` | no | `20` | A full scan that finds more than this share of a table missing sends no delete (see [Deletes](#deletes)). `100` disables the check. |
 | `BATCH_SIZE` | no | `100` | Maximum records per request (1–100). Requests are also capped at 4 MiB. |
@@ -402,6 +440,8 @@ The agent logs to stdout/stderr. **Stable log markers** (use these for alerting)
 | `rootkey.postgres.cycle_failed` | The agent could not connect to the database, or — in `logical` mode — the cycle failed for any reason, including a missing prerequisite (the reason is in the line). | More than a few in a row. **In `logical` mode a failing agent means WAL is being retained.** |
 | `rootkey.postgres.table_failed` | `scan` mode: one table could not be synced (dropped, privilege revoked, no key, more than 100 columns, API unavailable). Other tables continue. | Any occurrence. |
 | `rootkey.record.dead_letter` | A record was rejected for good or is beyond the size limits. Details are in `dead-letter.jsonl`. | Any occurrence. |
+| `rootkey.postgres.tables_too_large_for_scan` | `scan` mode, at start: the planner's row estimates say a cycle over all the tables plus the pause would pass five minutes. | Any occurrence → see [Choosing a capture mode](#choosing-a-capture-mode). |
+| `rootkey.postgres.lag_budget_exceeded` | A cycle and its pause together took more than five minutes: a change can wait longer than that. The line names the slowest tables. | Any occurrence → see [Choosing a capture mode](#choosing-a-capture-mode). |
 | `rootkey.postgres.mass_delete_suspected` | A full scan found more than `MAX_DELETE_PERCENT` of a table missing. **No delete was sent.** Repeated every cycle in `scan` mode and hourly in `logical` mode until resolved. | Any occurrence → a person decides. |
 | `rootkey.postgres.replication_gap` | The slot is gone, invalidated, or not where the agent left it. A new slot was created and every table is being read again in full. | Any occurrence — check `max_slot_wal_keep_size` and who manages slots. |
 | `rootkey.postgres.table_truncated` | A `TRUNCATE` of a protected table was read from the WAL. The table is being compared in full (the safety valve applies). | Review. |

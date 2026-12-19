@@ -217,6 +217,16 @@ class FakeOracle implements SourceDb {
     this.scans.push(table);
     yield* [...this.tables[table].values()];
   }
+  async consistent<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
+  async countRows(p: ScanPlan): Promise<number> {
+    return this.tables[p.table].size;
+  }
+  async *scanKeys(p: ScanPlan): AsyncIterable<Cell[]> {
+    // Rows are [scn, ...columns] and both test tables lead with their key.
+    for (const row of this.tables[p.table].values()) yield [row[1]];
+  }
   async fetchByRowIds(p: ScanPlan, rowIds: string[], withRowId = false): Promise<Cell[][]> {
     this.fetches.push(rowIds);
     this.rowIdReads.push(withRowId);

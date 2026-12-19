@@ -257,7 +257,9 @@ export function loadConfig(env: Env = process.env): Config {
     },
     databaseLabel: env.ORACLE_DATABASE_LABEL?.trim() || undefined,
     tables: parseTables(requireEnv(env, "ORACLE_TABLES"), readSecret(env, "ROOTKEY_API_KEY", false)),
-    pollIntervalSeconds: intEnv(env, "POLL_INTERVAL_SECONDS", 60, 5, 86_400),
+    // At most five minutes: the interval is the delay of every change
+    // (README → "What the time means").
+    pollIntervalSeconds: intEnv(env, "POLL_INTERVAL_SECONDS", 60, 5, 300),
     // In logminer mode the redo stream already carries every change, deletes
     // included; the periodic full scan is opt-in there.
     fullScanIntervalMinutes: intEnv(

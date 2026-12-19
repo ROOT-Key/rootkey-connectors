@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { loadConfig, Config } from "./config";
 import { FatalError } from "./errors";
-import { Deps, runCycle, runForever } from "./index";
+import { Deps, EVENT_LAG, lagSeconds, MAX_LAG_SECONDS, runCycle, runForever } from "./index";
 import type { LogMinerDb } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { Cell, TableMeta } from "./schema";
@@ -23,6 +23,11 @@ function fakeDb(overrides: Partial<SourceDb> = {}): SourceDb & { close: jest.Moc
     describeTable: async () => META,
     async *scan(): AsyncIterable<Cell[]> {
       yield ["100", "1", "Ana"];
+    },
+    consistent: async (fn: () => Promise<unknown>) => fn(),
+    countRows: async () => 1,
+    async *scanKeys(): AsyncIterable<Cell[]> {
+      yield ["1"];
     },
     fetchByRowIds: async () => [],
     fetchByKeys: async () => [],
@@ -266,6 +271,36 @@ describe("runCycle in logminer mode", () => {
       'rootkey.oracle.cycle_failed: reason="no LogMiner connection configured"',
     );
     expect(db.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("lag budget", () => {
+  it("adds the pause to the time a cycle took", () => {
+    expect(lagSeconds(55_000, 60)).toBe(115);
+    expect(lagSeconds(0, 300)).toBe(300);
+  });
+
+  it("warns when a cycle is so long that a change can wait more than the budget, and stays quiet otherwise", async () => {
+    for (const [cycleMs, warns] of [
+      [10_000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000 + 1000, true],
+    ] as const) {
+      const stop = new AbortController();
+      let clock = 0;
+      const warn = jest.fn();
+      const openSource = async () => {
+        clock += cycleMs;
+        setTimeout(() => stop.abort(), 1);
+        return fakeDb();
+      };
+      await runForever(
+        { ...cfg, pollIntervalSeconds: 60 },
+        { ...deps(fakeDb()), openSource, now: () => clock, log: { log: jest.fn(), warn, error: jest.fn() } },
+        stop.signal,
+      );
+      expect(warn.mock.calls.some(([m]) => String(m).startsWith(EVENT_LAG))).toBe(warns);
+    }
   });
 });
 

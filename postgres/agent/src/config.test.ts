@@ -95,6 +95,12 @@ describe("parseTables", () => {
 });
 
 describe("loadConfig", () => {
+  it("polls every minute in scan mode and every ten seconds in logical mode, and never less often than every five minutes", () => {
+    expect(loadConfig(BASE).pollIntervalSeconds).toBe(60);
+    expect(loadConfig({ ...BASE, CAPTURE_MODE: "logical" }).pollIntervalSeconds).toBe(10);
+    expect(loadConfig({ ...BASE, POLL_INTERVAL_SECONDS: "300" }).pollIntervalSeconds).toBe(300);
+  });
+
   it("applies defaults", () => {
     const cfg = loadConfig(BASE);
     expect(cfg).toEqual({
@@ -121,7 +127,7 @@ describe("loadConfig", () => {
       },
       databaseLabel: undefined,
       tables: [{ schema: "public", table: "orders", apiKey: "rk_conn_test" }],
-      pollIntervalSeconds: 300,
+      pollIntervalSeconds: 60,
       fullScanIntervalMinutes: 0,
       batchSize: 100,
       maxRecordBytes: 1_048_576,
@@ -221,6 +227,10 @@ describe("loadConfig", () => {
     [{ POSTGRES_PORT: "0" }, "POSTGRES_PORT must be an integer"],
     [{ BATCH_SIZE: "101" }, "BATCH_SIZE must be an integer"],
     [{ POLL_INTERVAL_SECONDS: "1.5" }, "POLL_INTERVAL_SECONDS must be an integer"],
+    // Every change waits for the next cycle: no interval of more than five minutes.
+    [{ POLL_INTERVAL_SECONDS: "301" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
+    [{ POLL_INTERVAL_SECONDS: "3600" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
+    [{ CAPTURE_MODE: "logical", POLL_INTERVAL_SECONDS: "600" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
     [{ REPLICATION_SLOT: "Bad-Name" }, "REPLICATION_SLOT must be"],
     [{ PUBLICATION: "" + "x".repeat(64) }, "PUBLICATION must be"],
   ])("rejects %j", (env, message) => {

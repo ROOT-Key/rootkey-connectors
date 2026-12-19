@@ -220,6 +220,9 @@ describe("loadConfig", () => {
     [{ ROOTKEY_API_URL: "http://api.rootkey.ai" }, "must use https://"],
     [{ ROOTKEY_RECORDS_PATH: "records" }, "must start with /"],
     [{ POLL_INTERVAL_SECONDS: "1" }, "POLL_INTERVAL_SECONDS must be an integer between 5"],
+    // Every change waits for the next cycle: no interval of more than five minutes.
+    [{ POLL_INTERVAL_SECONDS: "301" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
+    [{ POLL_INTERVAL_SECONDS: "86400" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
     [{ BATCH_SIZE: "ten" }, "BATCH_SIZE must be an integer"],
     [{ MAX_RECORD_BYTES: "2000000" }, "MAX_RECORD_BYTES must be an integer"],
   ])("rejects %j", (override, message) => {

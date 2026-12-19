@@ -23,6 +23,9 @@ export interface SourceDb {
   ): Promise<Cell[][]>;
   // Whether commit timestamps can be read: track_commit_timestamp is on.
   commitTimestampsAvailable(): Promise<boolean>;
+  // The planner's estimate of the table's rows (pg_class.reltuples), or
+  // undefined when there is none: never analysed, or a partitioned parent.
+  estimatedRows(schema: string, table: string): Promise<number | undefined>;
   // The current state of the rows with these keys (see lookupSql), one result
   // per read, all on one snapshot — which must already see the transactions
   // `xids` (see VISIBILITY_SQL).
@@ -204,6 +207,18 @@ export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
                       ELSE pg_current_wal_lsn() END)::text`,
       );
       return res[0][0]!;
+    },
+
+    async estimatedRows(schema: string, table: string): Promise<number | undefined> {
+      const res = await rows(
+        client,
+        `SELECT c.reltuples::bigint::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND c.relname = $2`,
+        [schema, table],
+      );
+      const estimate = res.length > 0 ? Number(res[0][0]) : NaN;
+      // -1: never vacuumed or analysed (PostgreSQL 14 and later).
+      return Number.isFinite(estimate) && estimate >= 0 ? estimate : undefined;
     },
 
     async commitTimestampsAvailable(): Promise<boolean> {

@@ -278,6 +278,29 @@ describe("source commit time", () => {
   });
 });
 
+describe("keys and count of a table", () => {
+  it("reads only the key columns, rendered as the full read renders them, and counts the rows", () => {
+    const plan = buildScanPlan(
+      { ...T, keyColumns: ["B", "A"] },
+      meta([
+        ["A", "VARCHAR2"],
+        ["B", "NUMBER"],
+        ["X", "CLOB"],
+      ]),
+    );
+    const from = 'FROM "HR"."EMPLOYEES" t';
+    expect(plan.countSql).toBe(`SELECT COUNT(*) ${from}`);
+    // The same expressions the full read uses for these columns, in key order.
+    const number = `TO_CHAR(t."B", 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`;
+    expect(plan.selectSql).toContain(number);
+    expect(plan.keysSql).toBe(`SELECT ${number}, t."A" ${from}`);
+    expect(plan.keysSql).not.toContain("ORA_ROWSCN");
+    expect(plan.keysSql).not.toContain('"X"');
+    // And a row of it becomes the key the full read produces.
+    expect(keyFromText(plan, ["1", "A-1"])).toBe(toRecord(plan, ["9", "A-1", "1", "x"]).key);
+  });
+});
+
 describe("keyFromText", () => {
   it("builds the same key as toRecord from the key columns alone", () => {
     const plan = buildScanPlan(

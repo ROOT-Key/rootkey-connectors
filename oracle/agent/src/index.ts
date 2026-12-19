@@ -1,5 +1,6 @@
 import type { Config } from "./config";
 import { FatalError } from "./errors";
+import { CycleSummary, lagSeconds, lagWarning, MAX_LAG_SECONDS } from "./lag";
 import { LogMinerDb, runMining } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { PostRecords } from "./rootkey";
@@ -11,6 +12,8 @@ import type { RetryOptions } from "./retry";
 export const EVENT_FATAL = "rootkey.connector.fatal";
 export const EVENT_CYCLE_FAILED = "rootkey.oracle.cycle_failed";
 export const EVENT_TABLE_FAILED = "rootkey.oracle.table_failed";
+
+export { EVENT_LAG, lagSeconds, MAX_LAG_SECONDS } from "./lag";
 
 export interface Deps {
   openSource: () => Promise<SourceDb>;
@@ -45,7 +48,7 @@ function report(log: Pick<Console, "log">, name: string, stats: SyncStats): void
  *
  * Returns true when every table synced.
  */
-export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
+export async function runCycle(cfg: Config, deps: Deps, summary?: CycleSummary): Promise<boolean> {
   const log = deps.log ?? console;
   const now = deps.now ?? Date.now;
 
@@ -86,15 +89,20 @@ export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
         cfg.tables,
         { ...opts, skipPrerequisiteCheck: cfg.logminer.skipPrerequisiteCheck },
       );
-      for (const { name, stats } of result.tables) report(log, name, stats);
+      for (const { name, stats } of result.tables) {
+        report(log, name, stats);
+        summary?.tables.push({ name, ms: 0 });
+      }
       return true;
     }
 
     for (const table of cfg.tables) {
       const name = `${table.schema}.${table.table}`;
+      const tableStarted = now();
       try {
         const stats = await syncTable({ db, store: deps.store, post: deps.post }, table, opts);
         report(log, name, stats);
+        summary?.tables.push({ name, ms: now() - tableStarted });
       } catch (err) {
         ok = false;
         if (err instanceof FatalError) {
@@ -126,8 +134,16 @@ export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
  * one cycle to the start of the next, so a slow scan can never overlap itself.
  */
 export async function runForever(cfg: Config, deps: Deps, signal: AbortSignal): Promise<void> {
+  const log = deps.log ?? console;
+  const now = deps.now ?? Date.now;
   while (!signal.aborted) {
-    await runCycle(cfg, deps);
+    const started = now();
+    const summary: CycleSummary = { tables: [] };
+    await runCycle(cfg, deps, summary);
+    const cycleMs = now() - started;
+    if (lagSeconds(cycleMs, cfg.pollIntervalSeconds) > MAX_LAG_SECONDS) {
+      log.warn(lagWarning(cfg, cycleMs, summary));
+    }
     await new Promise<void>((resolve) => {
       if (signal.aborted) return resolve();
       const timer = setTimeout(done, cfg.pollIntervalSeconds * 1000);

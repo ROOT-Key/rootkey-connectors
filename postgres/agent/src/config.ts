@@ -282,14 +282,16 @@ export function loadConfig(env: Env = process.env): Config {
     },
     databaseLabel: env.POSTGRES_DATABASE_LABEL?.trim() || undefined,
     tables: parseTables(requireEnv(env, "POSTGRES_TABLES"), readSecret(env, "ROOTKEY_API_KEY", false)),
-    // A scan cycle reads every table in full, so it is spaced out; a logical
-    // cycle only reads the WAL written since the previous one.
+    // A scan cycle reads every table in full, so it is spaced out more than a
+    // logical cycle, which only reads the WAL written since the previous one.
+    // Neither may be spaced further than five minutes: the interval is the
+    // delay of every change (README → "What the time means").
     pollIntervalSeconds: intEnv(
       env,
       "POLL_INTERVAL_SECONDS",
-      captureMode === "logical" ? 10 : 300,
+      captureMode === "logical" ? 10 : 60,
       5,
-      86_400,
+      300,
     ),
     // Logical mode only: the WAL already carries every change, deletes
     // included, so a periodic full comparison is opt-in. In scan mode every

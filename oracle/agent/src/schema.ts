@@ -42,6 +42,12 @@ export interface ScanPlan {
   selectSql: string;
   // selectSql with one more trailing column, the row's ROWID as text.
   selectWithRowIdSql: string;
+  // Only the key columns of every row, each rendered as in selectSql (use
+  // keyFromText to turn a row of it into a record key): what Oracle has to read
+  // to say which rows exist is an index, not the table.
+  keysSql: string;
+  // The number of rows the table holds.
+  countSql: string;
   // Same order as the SELECT list, after the leading ORA_ROWSCN column.
   columns: PlannedColumn[];
   keyColumns: string[];
@@ -351,12 +357,16 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
   const selectSql = `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")} ${from}`;
   const selectWithRowIdSql = `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")}, ROWIDTOCHAR(t.ROWID) ${from}`;
 
+  const keyExpressions = keyColumns.map((name) => expressions[columns.findIndex((c) => c.name === name)]);
+
   return {
     schema: table.schema,
     table: table.table,
     sql: `${selectSql} WHERE t.ORA_ROWSCN > TO_NUMBER(:scn)`,
     selectSql,
     selectWithRowIdSql,
+    keysSql: `SELECT ${keyExpressions.join(", ")} ${from}`,
+    countSql: `SELECT COUNT(*) ${from}`,
     columns,
     keyColumns,
     skipped,
