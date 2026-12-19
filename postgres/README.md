@@ -42,7 +42,7 @@ The deciding number is how long a change may wait. In both modes it is the pause
 |---|---|
 | All the tables together hold up to a few million rows (about 10 s of cycle per million rows), and nothing on the server may be changed | `scan` (the default; 60 s pause). Worst-case delay: the pause plus ~10 s per million rows. |
 | More rows than that, or writes you want reflected within seconds | `logical`. A cycle follows the changes, not the table; 10 s pause by default. |
-| PostgreSQL 12 or earlier | `scan` only: `logical` needs 13 or later. Keep the tables few and small enough for the delay you accept. |
+| PostgreSQL 12 or earlier | `logical` is refused: it needs 13 or later. `scan` is not refused, but these versions are not verified (see [What was verified](#what-was-verified-and-what-was-not)); if you use it, keep the tables few and small enough for the delay you accept. |
 | A hot standby, with no access to the primary | `scan` only: `logical` needs the primary. |
 | You cannot set `wal_level = logical` (a restart), grant `REPLICATION`, or tolerate a replication slot retaining WAL if the agent stops | `scan`. |
 
