@@ -32,8 +32,12 @@ export type PostRecords = (
  *   Content-Type: application/json
  *
  *   { "source": { type, database, schema, table, keyColumns },
- *     "records": [ { operation: "upsert", key, hash, scn, data },
- *                  { operation: "delete", key, scn }, … ] }
+ *     "records": [ { operation: "upsert", key, hash, scn, data, sourceCommittedAt? },
+ *                  { operation: "delete", key, scn, sourceCommittedAt? }, … ] }
+ *
+ * `sourceCommittedAt` (ISO 8601 UTC) is optional and informational: when the
+ * change was committed on the source database's clock. Sent only when the
+ * operator turned SEND_SOURCE_COMMITTED_AT on and the agent knows it.
  *
  * The API applies the records in array order and every operation is
  * idempotent, so a batch can be re-sent — whole or in part — safely.

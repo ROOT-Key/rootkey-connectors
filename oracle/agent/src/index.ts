@@ -68,6 +68,7 @@ export async function runCycle(cfg: Config, deps: Deps): Promise<boolean> {
       batchSize: cfg.batchSize,
       maxRecordBytes: cfg.maxRecordBytes,
       maxDeletePercent: cfg.maxDeletePercent,
+      sendSourceCommittedAt: cfg.sendSourceCommittedAt,
       fullScanIntervalMs: cfg.fullScanIntervalMinutes * 60_000,
       now,
       retry: deps.retry,

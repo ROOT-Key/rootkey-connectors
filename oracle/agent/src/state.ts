@@ -37,6 +37,8 @@ export interface DeadLetter {
   operation?: string;
   hash?: string;
   scn: string;
+  // Present only when the record carried a commit time.
+  sourceCommittedAt?: string;
   reason: string;
 }
 

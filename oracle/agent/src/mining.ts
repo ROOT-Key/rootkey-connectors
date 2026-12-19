@@ -1,7 +1,15 @@
 import type { TableConfig } from "./config";
 import type { SourceDb } from "./oracle";
 import type { PostRecords } from "./rootkey";
-import { keyBinds, keyFromText, parseLobLocatorKey, ScanPlan, toRecord } from "./schema";
+import {
+  keyBinds,
+  keyFromText,
+  normalizeCommitTime,
+  parseLobLocatorKey,
+  ScanPlan,
+  SourceRecord,
+  toRecord,
+} from "./schema";
 import type { StateStore } from "./state";
 import { fullScan, fullScanDue, openTableSession, SyncOptions, SyncStats, TableSession } from "./sync";
 
@@ -148,8 +156,12 @@ const OP_UNSUPPORTED = 255;
  * same whichever way it was captured. The exception is the key of a row that
  * no longer exists: MINE_VALUE recovers it from the undo data, one slot per
  * key column (and from the redo data, to recognise an UPDATE of the key).
+ *
+ * `withCommitTime` appends one last column, the commit time of the change's
+ * transaction as UTC text (see COMMIT_TIME_SQL). Without it the statement is
+ * exactly the one the agent has always run.
  */
-export function buildMiningQuery(plans: ScanPlan[], container?: string): string {
+export function buildMiningQuery(plans: ScanPlan[], container?: string, withCommitTime = false): string {
   const slots = Math.max(...plans.map((p) => p.keyColumns.length));
   const isTable = (p: ScanPlan): string =>
     `SEG_OWNER = ${literal(p.schema)} AND TABLE_NAME = ${literal(p.table)}`;
@@ -180,6 +192,7 @@ export function buildMiningQuery(plans: ScanPlan[], container?: string): string 
     ...Array.from({ length: slots }, (_, i) => slot(i, "REDO_VALUE")),
     // The only place LogMiner names the row of a LOB locator selection.
     `CASE WHEN OPERATION_CODE = ${OP_LOB_LOCATOR} THEN SQL_REDO END`,
+    ...(withCommitTime ? [COMMIT_TIME_SQL] : []),
   ];
   const where = [
     `OPERATION_CODE IN (${[OP_INSERT, OP_DELETE, OP_UPDATE, OP_DDL, OP_LOB_LOCATOR, OP_UNSUPPORTED].join(", ")})`,
@@ -189,6 +202,16 @@ export function buildMiningQuery(plans: ScanPlan[], container?: string): string 
   if (container !== undefined) where.push(`SRC_CON_NAME = ${literal(container)}`);
   return `SELECT ${select.join(", ")} FROM V$LOGMNR_CONTENTS WHERE ${where.join(" AND ")}`;
 }
+
+// COMMIT_TIMESTAMP is a DATE in the clock of the database server, which carries
+// no time zone. The server's offset from UTC is read in the same statement —
+// SYSDATE is local server time, SYS_EXTRACT_UTC(SYSTIMESTAMP) the same instant
+// in UTC — and rounded to a quarter of an hour (every real offset is a multiple
+// of that; the rounding absorbs the two clocks being read a moment apart). The
+// result is whole seconds: the resolution of a DATE.
+export const COMMIT_TIME_SQL =
+  "TO_CHAR(COMMIT_TIMESTAMP - ROUND((SYSDATE - CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE)) * 96) / 96, " +
+  `'YYYY-MM-DD"T"HH24:MI:SS"Z"')`;
 
 export interface MiningEvent {
   commitScn: string;
@@ -201,6 +224,9 @@ export interface MiningEvent {
   redo: Array<string | null>;
   // SQL_REDO of a LOB locator selection; null for every other operation.
   lobSql: string | null;
+  // When the transaction of this change committed, ISO 8601 UTC; undefined when
+  // the query did not ask for it or the log does not say.
+  committedAt?: string;
 }
 
 // For a table with LOB columns LogMiner reports many changes with this ROWID
@@ -219,6 +245,7 @@ export function parseMiningRow(row: MinedRow, slots: number): MiningEvent {
     undo: row.slice(6, 6 + slots).map(text),
     redo: row.slice(6 + slots, 6 + 2 * slots).map(text),
     lobSql: text(row[6 + 2 * slots]),
+    committedAt: normalizeCommitTime(text(row[7 + 2 * slots])),
   };
 }
 
@@ -249,10 +276,14 @@ function min(a: string, b: string): string {
 // What one table still has to do with the changes read so far, in the order
 // they were committed. Consecutive changes of the same kind are grouped, so
 // that rows are re-read (and deletions sent) a batch at a time.
+//
+// Each row or key also remembers the commit time of the last change that named
+// it (the changes arrive in commit order, so the last one wins — and a last
+// change with no known time leaves none, rather than an older change's).
 class Pending {
-  private rowIds = new Set<string>();
-  private keys = new Map<string, string[]>();
-  private deletes: Array<{ key: string; scn: string }> = [];
+  private rowIds = new Map<string, string | undefined>();
+  private keys = new Map<string, { key: string[]; committedAt?: string }>();
+  private deletes: Array<{ key: string; scn: string; sourceCommittedAt?: string }> = [];
   // Set when the redo log could not say what a change did to the table.
   needsFullScan = false;
   // Whether one of those changes was a write to a LOB value.
@@ -262,46 +293,60 @@ class Pending {
     readonly session: TableSession,
     private readonly db: SourceDb,
     private readonly batchSize: number,
+    // Whether the rows are read in a way that lets a commit time be matched to
+    // them (an extra ROWID column). Off: the reads are exactly what they were.
+    private readonly withCommitTime = false,
   ) {}
 
-  async addRow(rowId: string): Promise<void> {
+  async addRow(rowId: string, committedAt?: string): Promise<void> {
     if (this.deletes.length > 0) await this.flush();
-    this.rowIds.add(rowId);
+    this.rowIds.set(rowId, committedAt);
     if (this.rowIds.size >= this.batchSize) await this.flush();
   }
 
   // A row the log names by the value of its key rather than by ROWID. Returns
   // false when the key cannot be looked up exactly.
-  async addKey(key: Array<string | null>): Promise<boolean> {
+  async addKey(key: Array<string | null>, committedAt?: string): Promise<boolean> {
     if (keyBinds(this.session.plan, key, 0) === undefined) return false;
     if (this.deletes.length > 0) await this.flush();
-    this.keys.set(JSON.stringify(key), key as string[]);
+    this.keys.set(JSON.stringify(key), { key: key as string[], committedAt });
     if (this.keys.size >= this.batchSize) await this.flush();
     return true;
   }
 
-  async addDelete(key: string, scn: string): Promise<void> {
+  async addDelete(key: string, scn: string, sourceCommittedAt?: string): Promise<void> {
     if (this.rowIds.size > 0 || this.keys.size > 0) await this.flush();
-    this.deletes.push({ key, scn });
+    this.deletes.push({ key, scn, sourceCommittedAt });
     if (this.deletes.length >= this.batchSize) await this.flush();
   }
 
   async flush(): Promise<void> {
     const { session } = this;
     if (this.rowIds.size > 0) {
-      const rowIds = [...this.rowIds];
-      this.rowIds = new Set();
+      const times = this.rowIds;
+      this.rowIds = new Map();
       // A ROWID that holds no row any more yields nothing: the row was deleted
       // later, and that deletion is a change of its own further down the log.
-      for (const row of await this.db.fetchByRowIds(session.plan, rowIds)) {
-        await session.offer(toRecord(session.plan, row));
+      const rows = await this.db.fetchByRowIds(session.plan, [...times.keys()], this.withCommitTime);
+      for (const row of rows) {
+        const rowId = this.withCommitTime ? String(row[row.length - 1]) : undefined;
+        await session.offer(stamped(toRecord(session.plan, row), rowId && times.get(rowId)));
       }
     }
     if (this.keys.size > 0) {
-      const keys = [...this.keys.values()];
+      const entries = [...this.keys.values()];
       this.keys = new Map();
-      for (const row of await this.db.fetchByKeys(session.plan, keys)) {
-        await session.offer(toRecord(session.plan, row));
+      // The row read back is matched to its change by its record key, which
+      // keyFromText builds exactly as toRecord does.
+      const times = new Map(
+        entries.map((e) => [keyFromText(session.plan, e.key), e.committedAt] as const),
+      );
+      for (const row of await this.db.fetchByKeys(
+        session.plan,
+        entries.map((e) => e.key),
+      )) {
+        const record = toRecord(session.plan, row);
+        await session.offer(stamped(record, times.get(record.key)));
       }
     }
     if (this.deletes.length > 0) {
@@ -310,6 +355,11 @@ class Pending {
       await session.sendDeletes(deletes, true);
     }
   }
+}
+
+// The record with the commit time of the change that produced it, if one is known.
+function stamped(record: SourceRecord, committedAt: string | undefined | false): SourceRecord {
+  return committedAt ? { ...record, sourceCommittedAt: committedAt } : record;
 }
 
 async function apply(event: MiningEvent, pending: Pending): Promise<void> {
@@ -331,7 +381,7 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
     // supplemental logging on the table LogMiner names the row by its key;
     // without it nothing says which row it was.
     const key = parseLobLocatorKey(plan, event.lobSql);
-    if (!key || !(await pending.addKey(key))) {
+    if (!key || !(await pending.addKey(key, event.committedAt))) {
       pending.needsFullScan = true;
       pending.lobWithoutKey = true;
     }
@@ -341,7 +391,7 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
   // A change undone by ROLLBACK TO SAVEPOINT appears as its own inverse. Its
   // undo data is not the row's; whatever it did, reading the row settles it.
   if (event.rollback) {
-    if (event.rowId) await pending.addRow(event.rowId);
+    if (event.rowId) await pending.addRow(event.rowId, event.committedAt);
     return;
   }
 
@@ -350,7 +400,7 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
       pending.needsFullScan = true;
       return;
     }
-    await pending.addDelete(keyFromText(plan, undo), event.commitScn);
+    await pending.addDelete(keyFromText(plan, undo), event.commitScn, event.committedAt);
     return;
   }
 
@@ -364,14 +414,14 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
         // cannot be rebuilt from this change alone.
         pending.needsFullScan = true;
       } else {
-        await pending.addDelete(keyFromText(plan, undo), event.commitScn);
+        await pending.addDelete(keyFromText(plan, undo), event.commitScn, event.committedAt);
       }
     }
   }
 
   // INSERT, UPDATE, or a change LogMiner could not decode.
   if (event.rowId) {
-    await pending.addRow(event.rowId);
+    await pending.addRow(event.rowId, event.committedAt);
     return;
   }
   // No ROWID (a table with LOB columns): the key the row has after the change
@@ -379,7 +429,7 @@ async function apply(event: MiningEvent, pending: Pending): Promise<void> {
   // table has primary-key supplemental logging.
   const complete = (values: Array<string | null>): boolean => values.every((value) => value !== null);
   const key = complete(redo) ? redo : complete(undo) ? undo : undefined;
-  if (!key || !(await pending.addKey(key))) pending.needsFullScan = true;
+  if (!key || !(await pending.addKey(key, event.committedAt))) pending.needsFullScan = true;
 }
 
 /**
@@ -494,7 +544,7 @@ export async function runMining(
     const floors = new Map<string, bigint>();
     for (const session of sessions) {
       const id = JSON.stringify([session.plan.schema, session.plan.table]);
-      pending.set(id, new Pending(session, db, opts.batchSize));
+      pending.set(id, new Pending(session, db, opts.batchSize, opts.sendSourceCommittedAt === true));
       floors.set(id, BigInt(store.getTable(session.id).watermark ?? "0"));
     }
     const delivered = BigInt(state.commitScn);
@@ -508,6 +558,7 @@ export async function runMining(
       const sql = buildMiningQuery(
         sessions.map((s) => s.plan),
         container,
+        opts.sendSourceCommittedAt === true,
       );
       for await (const row of miner.mine(files, from, to, sql)) {
         const event = parseMiningRow(row, slots);

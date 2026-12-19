@@ -7,6 +7,7 @@ import {
   keySql,
   oversizedValue,
   parseLobLocatorKey,
+  normalizeCommitTime,
   rowIdSql,
   toRecord,
   TableMeta,
@@ -245,6 +246,35 @@ describe("reading rows by ROWID", () => {
       `SELECT TO_CHAR(t.ORA_ROWSCN), t."ID" FROM "HR"."EMPLOYEES" t ` +
         `WHERE t.ROWID IN (CHARTOROWID(:r0), CHARTOROWID(:r1))`,
     );
+  });
+});
+
+describe("source commit time", () => {
+  it("can read the ROWID of every row back, as the last column", () => {
+    const plan = buildScanPlan(T, meta([["ID", "VARCHAR2"]]));
+    expect(rowIdSql(plan, 1, true)).toBe(
+      `SELECT TO_CHAR(t.ORA_ROWSCN), t."ID", ROWIDTOCHAR(t.ROWID) FROM "HR"."EMPLOYEES" t ` +
+        `WHERE t.ROWID IN (CHARTOROWID(:r0))`,
+    );
+    // Without the flag, exactly the statement it always was.
+    expect(rowIdSql(plan, 1, false)).toBe(rowIdSql(plan, 1));
+    expect(plan.sql).not.toContain("ROWID");
+  });
+
+  it("normalizes a commit time to ISO 8601 UTC with milliseconds, or drops it", () => {
+    expect(normalizeCommitTime("2026-03-05T10:20:30Z")).toBe("2026-03-05T10:20:30.000Z");
+    expect(normalizeCommitTime("2026-03-05T11:20:30+01:00")).toBe("2026-03-05T10:20:30.000Z");
+    expect(normalizeCommitTime("")).toBeUndefined();
+    expect(normalizeCommitTime(null)).toBeUndefined();
+    expect(normalizeCommitTime(undefined)).toBeUndefined();
+    expect(normalizeCommitTime("0001-01-01T00:00:00Z")).toBeUndefined();
+    expect(normalizeCommitTime("soon")).toBeUndefined();
+  });
+
+  it("is no part of what toRecord builds or hashes", () => {
+    const plan = buildScanPlan(T, meta([["ID", "VARCHAR2"]]));
+    const record = toRecord(plan, ["100", "a"]);
+    expect(Object.keys(record)).toEqual(["operation", "key", "hash", "scn", "data"]);
   });
 });
 

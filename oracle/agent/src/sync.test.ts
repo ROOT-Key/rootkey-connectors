@@ -539,3 +539,74 @@ describe("TableSession.sendDeletes", () => {
     expect(deletes()).toEqual(["1", "2"]);
   });
 });
+
+describe("source commit time (the shared session)", () => {
+  const T1 = "2026-03-05T10:20:30.123Z";
+  const all = () => posted.flatMap((p) => p.records);
+
+  describe("Happy Path", () => {
+    it("sends the time of an upsert and of a delete it is handed, while the setting is on", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.offer({ operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } });
+      await session.sendDeletes([{ key: "1", scn: "9", sourceCommittedAt: T1 }]);
+      expect(all()).toEqual([
+        { operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 },
+        { operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } },
+        { operation: "delete", key: "1", scn: "9", sourceCommittedAt: T1 },
+      ]);
+    });
+
+    it("writes the time into the dead-letter entry, and nothing extra without one", async () => {
+      post.mockRejectedValue(new PermanentError("400 bad"));
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.offer({ operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } });
+      await session.flush();
+      const letters = fs
+        .readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(letters.find((l) => l.key === "1")).toMatchObject({ sourceCommittedAt: T1 });
+      expect(Object.keys(letters.find((l) => l.key === "2"))).not.toContain("sourceCommittedAt");
+    });
+  });
+
+  describe("Error Scenarios", () => {
+    it("drops the time while the setting is off, whatever the capture code hands over", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options());
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.sendDeletes([{ key: "1", scn: "9", sourceCommittedAt: T1 }]);
+      expect(all().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+  });
+
+  describe("Edge Cases", () => {
+    it("sends none in rowscn mode even with the setting on: ORA_ROWSCN is no commit time", async () => {
+      db.rows = [
+        ["100", "1", "Ana"],
+        ["120", "2", "Rui"],
+      ];
+      await sync({ sendSourceCommittedAt: true });
+      expect(all()).toHaveLength(2);
+      expect(all().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+
+    it("does not let the extra field change which rows are too large", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      const bare: SourceRecord = { operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 } };
+      const limit = Buffer.byteLength(JSON.stringify(bare));
+      const exact = await openTableSession(
+        { db, store, post },
+        TABLE,
+        options({ sendSourceCommittedAt: true, maxRecordBytes: limit }),
+      );
+      await exact.offer({ ...bare, sourceCommittedAt: T1 });
+      await exact.flush();
+      expect(exact.stats.deadLettered).toBe(0);
+      expect(all()).toEqual([{ ...bare, sourceCommittedAt: T1 }]);
+      void session;
+    });
+  });
+});

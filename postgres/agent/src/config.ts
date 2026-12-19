@@ -44,6 +44,10 @@ export interface Config {
   batchSize: number;
   maxRecordBytes: number;
   maxDeletePercent: number;
+  // Send the commit time of the change, when the agent knows it, as
+  // `sourceCommittedAt` on each operation. Off by default: a ROOTKey API that
+  // does not know the field may refuse the batch.
+  sendSourceCommittedAt: boolean;
   stateDir: string;
 }
 
@@ -89,6 +93,13 @@ function intEnv(env: Env, name: string, fallback: number, min: number, max: numb
     throw new Error(`${name} must be an integer between ${min} and ${max}, got "${raw}"`);
   }
   return value;
+}
+
+function boolEnv(env: Env, name: string): boolean {
+  const raw = (env[name] ?? "").trim().toLowerCase();
+  if (raw === "" || raw === "false") return false;
+  if (raw === "true") return true;
+  throw new Error(`${name} must be "true" or "false", got "${env[name]}"`);
 }
 
 function checkIdentifier(value: unknown, what: string): string {
@@ -288,6 +299,7 @@ export function loadConfig(env: Env = process.env): Config {
     batchSize: intEnv(env, "BATCH_SIZE", 100, 1, 100),
     maxRecordBytes: intEnv(env, "MAX_RECORD_BYTES", 1_048_576, 1024, 1_048_576),
     maxDeletePercent: intEnv(env, "MAX_DELETE_PERCENT", 20, 0, 100),
+    sendSourceCommittedAt: boolEnv(env, "SEND_SOURCE_COMMITTED_AT"),
     stateDir: (env.STATE_DIR ?? "/var/lib/rootkey-postgres").trim(),
   };
 }

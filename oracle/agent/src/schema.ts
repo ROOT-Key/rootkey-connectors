@@ -40,6 +40,8 @@ export interface ScanPlan {
   sql: string;
   // The same SELECT without a WHERE clause; rowIdSql() restricts it to rows.
   selectSql: string;
+  // selectSql with one more trailing column, the row's ROWID as text.
+  selectWithRowIdSql: string;
   // Same order as the SELECT list, after the leading ORA_ROWSCN column.
   columns: PlannedColumn[];
   keyColumns: string[];
@@ -52,9 +54,12 @@ export interface ScanPlan {
 // Access by ROWID is the cheapest read Oracle has — no index, no scan — which
 // is what lets logminer mode re-read changed rows at a cost independent of the
 // table's size.
-export function rowIdSql(plan: ScanPlan, count: number): string {
+//
+// With `withRowId` each row ends with its own ROWID, so the caller can tell
+// which of the requested rows it is (the rows come back in no particular order).
+export function rowIdSql(plan: ScanPlan, count: number, withRowId = false): string {
   const binds = Array.from({ length: count }, (_, i) => `CHARTOROWID(:r${i})`).join(", ");
-  return `${plan.selectSql} WHERE t.ROWID IN (${binds})`;
+  return `${withRowId ? plan.selectWithRowIdSql : plan.selectSql} WHERE t.ROWID IN (${binds})`;
 }
 
 // One bind set per key (see keySql). `undefined` when a key value is not in the
@@ -197,6 +202,10 @@ export interface SourceRecord {
   hash: string;
   scn: string;
   data: Record<string, string | number | null>;
+  // When the change was committed, on the database's own clock (ISO 8601, UTC).
+  // Informational, optional, and only set when the agent knows it (see README →
+  // "What the time means"). Never part of `data`, so never part of the hash.
+  sourceCommittedAt?: string;
 }
 
 // A row that no longer exists in Oracle. ROOTKey marks the record deleted
@@ -205,6 +214,7 @@ export interface DeleteRecord {
   operation: "delete";
   key: string;
   scn: string;
+  sourceCommittedAt?: string;
 }
 
 export type WireRecord = SourceRecord | DeleteRecord;
@@ -337,15 +347,16 @@ export function buildScanPlan(table: TableConfig, meta: TableMeta): ScanPlan {
 
   // ORA_ROWSCN is fetched as text: with the 8-byte SCN format (COMPATIBLE >=
   // 12.2) it can exceed the range a JavaScript number represents exactly.
-  const selectSql =
-    `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")} ` +
-    `FROM ${quote(table.schema)}.${quote(table.table)} t`;
+  const from = `FROM ${quote(table.schema)}.${quote(table.table)} t`;
+  const selectSql = `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")} ${from}`;
+  const selectWithRowIdSql = `SELECT TO_CHAR(t.ORA_ROWSCN), ${expressions.join(", ")}, ROWIDTOCHAR(t.ROWID) ${from}`;
 
   return {
     schema: table.schema,
     table: table.table,
     sql: `${selectSql} WHERE t.ORA_ROWSCN > TO_NUMBER(:scn)`,
     selectSql,
+    selectWithRowIdSql,
     columns,
     keyColumns,
     skipped,
@@ -415,6 +426,15 @@ export function keyFromText(plan: ScanPlan, values: Array<string | null>): strin
       return convert(values[i], col.kind);
     }),
   );
+}
+
+// An ISO 8601 UTC timestamp with milliseconds, or undefined for anything that
+// is not a plausible date. A time that cannot be read is dropped, never repaired.
+export function normalizeCommitTime(text: string | null | undefined): string | undefined {
+  if (text === null || text === undefined) return undefined;
+  const date = new Date(Date.parse(text));
+  const year = date.getUTCFullYear();
+  return Number.isNaN(year) || year < 1970 || year > 9999 ? undefined : date.toISOString();
 }
 
 // The first value of a record the API would refuse for its size, if any.

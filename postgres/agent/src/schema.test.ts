@@ -7,9 +7,13 @@ import {
   isReservedName,
   keyFromText,
   lookupSql,
+  lookupVersion,
   oversizedValue,
+  COMMIT_TIME_SQL,
+  normalizeCommitTime,
   pageCursor,
   pageSql,
+  rowCommitTime,
   parseLsn,
   TableMeta,
   toJsonNumber,
@@ -212,6 +216,38 @@ describe("SQL", () => {
     expect(pageCursor(plan, ["1", "2.00", "x", "1", "$2.00"])).toEqual(["1", "$2.00"]);
   });
 
+  it("asks for the commit time only when told to, as the last column", () => {
+    // Off: the statement is exactly what it has always been.
+    expect(pageSql(plan, true, 10, false)).toBe(pageSql(plan, true, 10));
+    expect(pageSql(plan, true, 10)).not.toContain("pg_xact_commit_timestamp");
+    const withTime = pageSql(plan, true, 10, true);
+    expect(withTime).toContain(
+      `(t."order_id")::text, (t."m")::text, ${COMMIT_TIME_SQL} FROM "Sh"."It ems" t ORDER BY`,
+    );
+    // In UTC and in milliseconds, whatever the session's TimeZone.
+    expect(COMMIT_TIME_SQL).toContain("pg_xact_commit_timestamp(t.xmin) AT TIME ZONE 'UTC'");
+    expect(COMMIT_TIME_SQL).toContain("MS");
+    // The page cursor is still the key, not the time that follows it.
+    expect(pageCursor(plan, ["1", "2.00", "x", "1", "$2.00", "2026-01-01T00:00:00.000Z"])).toEqual(["1", "$2.00"]);
+  });
+
+  it("reads the commit time of a row, or nothing", () => {
+    const row = ["1", "2.00", "x", "1", "$2.00"];
+    expect(rowCommitTime(plan, row)).toBeUndefined();
+    expect(rowCommitTime(plan, [...row, null])).toBeUndefined();
+    expect(rowCommitTime(plan, [...row, "2026-03-05T10:20:30.123Z"])).toBe("2026-03-05T10:20:30.123Z");
+    expect(rowCommitTime(plan, [...row, "not a time"])).toBeUndefined();
+  });
+
+  it("normalizes a commit time to ISO 8601 UTC with milliseconds", () => {
+    expect(normalizeCommitTime("2026-03-05T10:20:30Z")).toBe("2026-03-05T10:20:30.000Z");
+    expect(normalizeCommitTime("2026-03-05T11:20:30.5+01:00")).toBe("2026-03-05T10:20:30.500Z");
+    expect(normalizeCommitTime("")).toBeUndefined();
+    expect(normalizeCommitTime("0001-01-01T00:00:00Z")).toBeUndefined();
+    expect(normalizeCommitTime(null)).toBeUndefined();
+    expect(normalizeCommitTime(undefined)).toBeUndefined();
+  });
+
   it("looks rows up by key, rendering the requested key canonically", () => {
     expect(lookupSql(plan)).toBe(
       'SELECT (t.tableoid IS NOT NULL)::text, (k.c0)::text, (k.c1)::numeric::text, ' +
@@ -220,6 +256,28 @@ describe("SQL", () => {
         "FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS u(c0, c1, ord)) k " +
         'LEFT JOIN "Sh"."It ems" t ON t."order_id" = k.c0 AND t."m" = k.c1 ORDER BY k.ord',
     );
+  });
+
+  it("asks for the row's version after its columns, leaving the plain statement as it was", () => {
+    const plain = lookupSql(plan);
+    expect(lookupSql(plan, { commitTime: false })).toBe(
+      plain.replace(`(t."sku")::text FROM`, `(t."sku")::text, (t.xmin)::text FROM`),
+    );
+    expect(lookupSql(plan, { commitTime: true })).toBe(
+      plain.replace(`(t."sku")::text FROM`, `(t."sku")::text, (t.xmin)::text, ${COMMIT_TIME_SQL} FROM`),
+    );
+  });
+
+  it("reads the version of a looked-up row", () => {
+    // found, 2 key cells, 3 columns, then xmin and the time.
+    const row = ["true", "1", "2", "a", "b", "c", "4294967295", "2026-03-05T10:20:30.123Z"];
+    expect(lookupVersion(plan, row)).toEqual({ xmin: 4294967295, commitTime: "2026-03-05T10:20:30.123Z" });
+    expect(lookupVersion(plan, row.slice(0, 7))).toEqual({ xmin: 4294967295, commitTime: undefined });
+    expect(lookupVersion(plan, [...row.slice(0, 6), null, null])).toEqual({ xmin: undefined, commitTime: undefined });
+    expect(lookupVersion(plan, [...row.slice(0, 6), "not a number", "garbage"])).toEqual({
+      xmin: undefined,
+      commitTime: undefined,
+    });
   });
 });
 

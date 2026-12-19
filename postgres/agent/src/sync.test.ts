@@ -321,3 +321,159 @@ describe("helpers", () => {
     expect(fullScanDue({ scanGeneration: 0 }, hourly)).toBe(true);
   });
 });
+
+describe("source commit time (scan mode)", () => {
+  const T1 = "2026-03-05T10:20:30.123Z";
+  const T2 = "2026-03-05T10:25:00.000Z";
+  // Rows 1 and 3 have a commit time on the server; row 2 does not (it was
+  // written before track_commit_timestamp was switched on, or has been frozen).
+  const stamp = (): void => {
+    table.commitTimes.set(JSON.stringify(["1"]), T1);
+    table.commitTimes.set(JSON.stringify(["3"]), T2);
+  };
+  const upserts = () => api.sent().filter((r) => r.operation === "upsert");
+  const times = () => Object.fromEntries(upserts().map((r) => [r.key, r.sourceCommittedAt]));
+
+  describe("Happy Path", () => {
+    it("sends the commit time of each row the server holds one for", async () => {
+      stamp();
+      await sync({ sendSourceCommittedAt: true });
+      expect(times()).toEqual({ "1": T1, "2": undefined, "3": T2 });
+      // Rows without a time carry no field at all, rather than a null one.
+      expect(Object.keys(upserts().find((r) => r.key === "2")!)).not.toContain("sourceCommittedAt");
+    });
+
+    it("asks the server for the time once per page, only when it is going to be sent", async () => {
+      stamp();
+      const d = deps();
+      await syncTable(d, TABLE, opts({ sendSourceCommittedAt: true, pageRows: 2 }));
+      expect(d.db.pageRequests).toEqual([true, true]);
+    });
+
+    it("leaves the time out of the hash and out of the dedup", async () => {
+      stamp();
+      await sync();
+      const without = upserts().map((r) => (r.operation === "upsert" ? r.hash : ""));
+
+      // Same rows, now with the time switched on: nothing is re-sent for the
+      // sake of the new field.
+      api.calls = [];
+      await sync({ sendSourceCommittedAt: true });
+      expect(api.calls).toEqual([]);
+
+      // And a fresh agent that sends the time computes the very same hashes.
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-sync-"));
+      store = new StateStore(dir);
+      await sync({ sendSourceCommittedAt: true });
+      expect(upserts().map((r) => (r.operation === "upsert" ? r.hash : ""))).toEqual(without);
+    });
+
+    it("sends a changed row with the time of the transaction that changed it", async () => {
+      stamp();
+      await sync({ sendSourceCommittedAt: true });
+      api.calls = [];
+      table.put(["1", "a2"]);
+      table.commitTimes.set(JSON.stringify(["1"]), T2);
+      await sync({ sendSourceCommittedAt: true });
+      expect(times()).toEqual({ "1": T2 });
+    });
+
+    it("records the time in the dead-letter entry, and leaves the format alone without one", async () => {
+      stamp();
+      api.fail = (records) => (records.some((r) => r.key === "1") ? new PermanentError("400 bad") : undefined);
+      await sync({ sendSourceCommittedAt: true });
+      // Never stored as delivered, so the row is offered again — this time
+      // the server holds no time for it.
+      table.commitTimes.delete(JSON.stringify(["1"]));
+      await sync({ sendSourceCommittedAt: true });
+      const letters = fs
+        .readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(letters[0]).toMatchObject({ key: "1", sourceCommittedAt: T1 });
+      expect(Object.keys(letters[1])).not.toContain("sourceCommittedAt");
+    });
+  });
+
+  describe("Error Scenarios", () => {
+    it("sends no time, and asks for none, while the setting is off", async () => {
+      stamp();
+      const d = deps();
+      await syncTable(d, TABLE, opts());
+      expect(d.db.pageRequests).toEqual([false]);
+      expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+
+    it("sends no time, and asks for none, when the server does not track commit timestamps", async () => {
+      stamp();
+      const d = deps();
+      d.db.commitTimestamps = false;
+      const stats = await syncTable(d, TABLE, opts({ sendSourceCommittedAt: true }));
+      expect(stats).toMatchObject({ sent: 3 });
+      expect(d.db.pageRequests).toEqual([false]);
+      expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+
+    it("delivers anyway when it cannot find out whether the server tracks them", async () => {
+      stamp();
+      const d = deps();
+      d.db.commitTimestampsAvailable = async () => {
+        throw new Error("permission denied");
+      };
+      const stats = await syncTable(d, TABLE, opts({ sendSourceCommittedAt: true }));
+      expect(stats).toMatchObject({ sent: 3 });
+      expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+
+    it("drops a time that is not a date instead of sending it", async () => {
+      table.commitTimes.set(JSON.stringify(["1"]), "garbage");
+      await sync({ sendSourceCommittedAt: true });
+      expect(times()).toEqual({ "1": undefined, "2": undefined, "3": undefined });
+    });
+  });
+
+  describe("Edge Cases", () => {
+    it("gives a row deleted from the table no time: it is found by elimination", async () => {
+      stamp();
+      await sync({ sendSourceCommittedAt: true });
+      api.calls = [];
+      table.remove(["1"]);
+      await sync({ sendSourceCommittedAt: true });
+      expect(api.sent()).toEqual([{ operation: "delete", key: "1", scn: "0/AA" }]);
+    });
+
+    it("does not let the extra field change which rows are too large", async () => {
+      stamp();
+      table.put(["1", "x".repeat(1000)]);
+      // The limit is exactly the size of the record without the time.
+      const bare = Buffer.byteLength(
+        JSON.stringify({
+          operation: "upsert",
+          key: "1",
+          hash: `sha256:${"0".repeat(64)}`,
+          scn: "0/AA",
+          data: { id: 1, v: "x".repeat(1000) },
+        }),
+      );
+      const stats = await sync({ sendSourceCommittedAt: true, maxRecordBytes: bare });
+      expect(stats.deadLettered).toBe(0);
+      expect(times()["1"]).toBe(T1);
+    });
+
+    it("sends the time of a delete it is handed, and only while the setting is on", async () => {
+      for (const on of [true, false]) {
+        api.calls = [];
+        const session = await openTableSession(deps(), TABLE, opts({ sendSourceCommittedAt: on }));
+        await session.offer({ operation: "upsert", key: "9", hash: "h", scn: "0/1", data: { id: 9 } });
+        await session.sendDeletes([{ key: "9", scn: "0/2", sourceCommittedAt: T1 }]);
+        expect(api.sent().filter((r) => r.operation === "delete")).toEqual([
+          { operation: "delete", key: "9", scn: "0/2", ...(on ? { sourceCommittedAt: T1 } : {}) },
+        ]);
+        store.markDeleted(ID, ["9"]);
+      }
+    });
+  });
+});

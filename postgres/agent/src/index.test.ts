@@ -5,7 +5,7 @@ import type { Config } from "./config";
 import { FatalError } from "./errors";
 import { Deps, EVENT_CYCLE_FAILED, EVENT_FATAL, EVENT_TABLE_FAILED, runCycle, runForever } from "./index";
 import { StateStore } from "./state";
-import { column, FakeApi, FakeDb, fakeDb, FakeSlot, fakeSlot, FakeTable, quietLog } from "./testkit";
+import { column, FakeApi, FakeDb, fakeDb, FakeSlot, fakeSlot, FakeTable, quietLog, wal } from "./testkit";
 
 const CONNECTION = { host: "h", port: 5432, database: "appdb", user: "u", password: "p" };
 
@@ -25,6 +25,7 @@ function config(extra: Partial<Config> = {}): Config {
     batchSize: 100,
     maxRecordBytes: 1_048_576,
     maxDeletePercent: 20,
+    sendSourceCommittedAt: false,
     stateDir: "/unused",
     ...extra,
   };
@@ -64,6 +65,44 @@ beforeEach(() => {
 afterEach(() => {
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("runCycle: source commit time", () => {
+  const AT = "2026-03-05T10:20:30.123Z";
+
+  it("sends the time end to end in scan mode when the setting is on, and not when it is off", async () => {
+    db.tables["shop.a"].commitTimes.set(JSON.stringify(["1"]), AT);
+    await runCycle(config(), deps());
+    expect(api.sent().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+
+    // A fresh state directory: the same rows are delivered again, now with the time.
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-index-"));
+    store = new StateStore(dir);
+    api.calls = [];
+    expect(await runCycle(config({ sendSourceCommittedAt: true }), deps())).toBe(true);
+    expect(api.calls[0].records[0]).toMatchObject({ operation: "upsert", key: "1", sourceCommittedAt: AT });
+    // The other table's rows have no time on the server: no field.
+    expect(api.calls[1].records.every((r) => !("sourceCommittedAt" in r))).toBe(true);
+  });
+
+  it("sends the time end to end in logical mode", async () => {
+    const cfg = config({ captureMode: "logical", sendSourceCommittedAt: true });
+    await runCycle(cfg, deps());
+    api.calls = [];
+    db.tables["shop.a"].put(["2", "new"]);
+    db.tables["shop.a"].xmins.set(JSON.stringify(["2"]), 501);
+    slot.commitAt(
+      new Date(AT),
+      501,
+      "0/200",
+      wal.relation(1, "shop", "a", ["id", "v"]),
+      wal.insert(1, ["2", "new"]),
+    );
+    expect(await runCycle(cfg, deps())).toBe(true);
+    expect(api.sent()).toEqual([expect.objectContaining({ operation: "upsert", key: "2", sourceCommittedAt: AT })]);
+  });
 });
 
 describe("runCycle (scan mode)", () => {

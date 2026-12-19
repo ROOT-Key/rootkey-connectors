@@ -95,6 +95,10 @@ export interface SourceRecord {
   hash: string;
   scn: string;
   data: Record<string, Value>;
+  // When the change was committed, on the database's own clock (ISO 8601, UTC).
+  // Informational, optional, and only set when the agent knows it (see README →
+  // "What the time means"). Never part of `data`, so never part of the hash.
+  sourceCommittedAt?: string;
 }
 
 // A row that no longer exists in PostgreSQL. ROOTKey marks the record deleted
@@ -103,6 +107,7 @@ export interface DeleteRecord {
   operation: "delete";
   key: string;
   scn: string;
+  sourceCommittedAt?: string;
 }
 
 export type WireRecord = SourceRecord | DeleteRecord;
@@ -308,20 +313,57 @@ function relation(plan: ScanPlan): string {
  * previous one ended, so reading a table costs one pass over its primary-key
  * index however large it is, and no transaction or cursor stays open between
  * pages.
+ *
+ * `withCommitTime` appends one last column: the commit time of the transaction
+ * that wrote the row version being read (see COMMIT_TIME_SQL). Without it the
+ * statement is exactly the one the agent has always run.
  */
-export function pageSql(plan: ScanPlan, first: boolean, limit: number): string {
+export function pageSql(plan: ScanPlan, first: boolean, limit: number, withCommitTime = false): string {
   const keys = plan.keyColumns.map((k) => `t.${quote(k)}`);
   const params = plan.keyColumns.map((k, i) => `$${i + 1}::${planned(plan, k).castType}`);
   const where = first ? "" : ` WHERE (${keys.join(", ")}) > (${params.join(", ")})`;
+  const select = [
+    ...plan.expressions,
+    ...keys.map((k) => `(${k})::text`),
+    ...(withCommitTime ? [COMMIT_TIME_SQL] : []),
+  ];
   return (
-    `SELECT ${[...plan.expressions, ...keys.map((k) => `(${k})::text`)].join(", ")} ` +
+    `SELECT ${select.join(", ")} ` +
     `FROM ${relation(plan)} t${where} ORDER BY ${keys.join(", ")} LIMIT ${limit}`
   );
 }
 
 // The parameters of the page after `row` (a row returned by pageSql).
 export function pageCursor(plan: ScanPlan, row: Cell[]): string[] {
-  return row.slice(plan.columns.length) as string[];
+  const from = plan.columns.length;
+  return row.slice(from, from + plan.keyColumns.length) as string[];
+}
+
+// The commit time of the transaction that wrote this version of the row (xmin
+// is the transaction that created the version, so for an updated row it is the
+// last update). NULL — and so no time — when PostgreSQL does not hold it: the
+// transaction committed before track_commit_timestamp was switched on, or is so
+// old that the server has discarded its commit timestamp. Raises an error when
+// track_commit_timestamp is off, which is why the statement is only built after
+// that setting has been checked (see SourceDb.commitTimestampsAvailable).
+// Millisecond precision, like Date#toISOString, whatever the session's
+// TimeZone.
+export const COMMIT_TIME_SQL =
+  `to_char(pg_xact_commit_timestamp(t.xmin) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+
+// The commit time carried by a row of pageSql(…, withCommitTime = true), or
+// undefined when the row has none (the column is absent or NULL).
+export function rowCommitTime(plan: ScanPlan, row: Cell[]): string | undefined {
+  return normalizeCommitTime(row[plan.columns.length + plan.keyColumns.length]);
+}
+
+// An ISO 8601 UTC timestamp with milliseconds, or undefined for anything that
+// is not a valid date. A time that cannot be read is dropped, never repaired.
+export function normalizeCommitTime(text: string | null | undefined): string | undefined {
+  if (text === null || text === undefined) return undefined;
+  const date = new Date(Date.parse(text));
+  const year = date.getUTCFullYear();
+  return Number.isNaN(year) || year < 1970 || year > 9999 ? undefined : date.toISOString();
 }
 
 /**
@@ -335,7 +377,7 @@ export function pageCursor(plan: ScanPlan, row: Cell[]): string[] {
  * renders the column, so the key of a row that is gone comes out exactly as
  * it did when the row was read.
  */
-export function lookupSql(plan: ScanPlan): string {
+export function lookupSql(plan: ScanPlan, version?: { commitTime: boolean }): string {
   const n = plan.keyColumns.length;
   const names = plan.keyColumns.map((_, i) => `c${i}`);
   const casts = plan.keyColumns.map((k, i) => `u.c${i}::${planned(plan, k).castType} AS c${i}`);
@@ -347,7 +389,13 @@ export function lookupSql(plan: ScanPlan): string {
   const join = plan.keyColumns.map((k, i) => `t.${quote(k)} = k.c${i}`).join(" AND ");
   const arrays = Array.from({ length: n }, (_, i) => `$${i + 1}::text[]`).join(", ");
   return (
-    `SELECT (t.tableoid IS NOT NULL)::text, ${[...canonical, ...plan.expressions].join(", ")} ` +
+    `SELECT (t.tableoid IS NOT NULL)::text, ` +
+    `${[
+      ...canonical,
+      ...plan.expressions,
+      ...(version ? ["(t.xmin)::text"] : []),
+      ...(version?.commitTime ? [COMMIT_TIME_SQL] : []),
+    ].join(", ")} ` +
     `FROM (SELECT u.ord, ${casts.join(", ")} ` +
     `FROM unnest(${arrays}) WITH ORDINALITY AS u(${[...names, "ord"].join(", ")})) k ` +
     `LEFT JOIN ${relation(plan)} t ON ${join} ORDER BY k.ord`
@@ -407,6 +455,24 @@ export function toRecord(plan: ScanPlan, row: Cell[], scn: string): SourceRecord
 // what toRecord() does.
 export function keyFromText(plan: ScanPlan, values: Cell[]): string {
   return encodeKey(plan.keyColumns.map((name, i) => convert(values[i], planned(plan, name).kind)));
+}
+
+// The version of the row a lookupSql(plan, version) row holds: the transaction
+// that wrote it (xmin, 32 bits, as the WAL names transactions) and, when the
+// statement asked for it, that transaction's commit time. Both are absent for a
+// key whose row does not exist.
+export interface RowVersion {
+  xmin?: number;
+  commitTime?: string;
+}
+
+export function lookupVersion(plan: ScanPlan, row: Cell[]): RowVersion {
+  const at = 1 + plan.keyColumns.length + plan.columns.length;
+  const xmin = row[at] === null || row[at] === undefined ? undefined : Number(row[at]);
+  return {
+    xmin: xmin !== undefined && Number.isInteger(xmin) ? xmin : undefined,
+    commitTime: normalizeCommitTime(row[at + 1]),
+  };
 }
 
 // One row returned by lookupSql, interpreted.

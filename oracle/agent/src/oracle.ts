@@ -11,8 +11,9 @@ export interface SourceDb {
   // result set.
   scan(sql: string, fromScn: string): AsyncIterable<Cell[]>;
   // The current values of the rows at these ROWIDs, in no particular order.
-  // A ROWID that no longer holds a row simply yields nothing.
-  fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]>;
+  // A ROWID that no longer holds a row simply yields nothing. With `withRowId`
+  // each row ends with its ROWID as text.
+  fetchByRowIds(plan: ScanPlan, rowIds: string[], withRowId?: boolean): Promise<Cell[][]>;
   // The current values of the rows with these keys (canonical text of each
   // key column, in plan.keyColumns order; every key accepted by keyBinds()).
   // A key that no longer exists simply yields nothing.
@@ -112,14 +113,18 @@ export async function openSource(cfg: Config["oracle"]): Promise<SourceDb> {
       }
     },
 
-    async fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]> {
+    async fetchByRowIds(plan: ScanPlan, rowIds: string[], withRowId = false): Promise<Cell[][]> {
       const read = async (ids: string[]): Promise<Cell[][]> => {
         const binds: Record<string, string> = {};
         ids.forEach((id, i) => {
           binds[`r${i}`] = id;
         });
         try {
-          const result = await connection.execute<Cell[]>(rowIdSql(plan, ids.length), binds, options);
+          const result = await connection.execute<Cell[]>(
+            rowIdSql(plan, ids.length, withRowId),
+            binds,
+            options,
+          );
           return result.rows ?? [];
         } catch (err) {
           // ORA-01410 "invalid ROWID": the ROWID belongs to a segment the

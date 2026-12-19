@@ -126,6 +126,7 @@ describe("loadConfig", () => {
       batchSize: 100,
       maxRecordBytes: 1_048_576,
       maxDeletePercent: 20,
+      sendSourceCommittedAt: false,
       stateDir: "/var/lib/rootkey-postgres",
     });
   });
@@ -154,6 +155,16 @@ describe("loadConfig", () => {
     expect(cfg.maxRecordBytes).toBe(2048);
     expect(cfg.maxDeletePercent).toBe(0);
     expect(cfg.stateDir).toBe("/data");
+  });
+
+  it("sends the source commit time only when asked to", () => {
+    expect(loadConfig(BASE).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "false" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: " TRUE " }).sendSourceCommittedAt).toBe(true);
+    expect(() => loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "yes" })).toThrow(
+      'SEND_SOURCE_COMMITTED_AT must be "true" or "false"',
+    );
   });
 
   it("configures logical mode with its own role, slot and publication", () => {

@@ -22,7 +22,8 @@ async function main(): Promise<void> {
   const tables = cfg.tables.map((t) => `${t.schema}.${t.table}`).join(", ");
   console.log(
     `ROOTKey PostgreSQL connector started: tables=[${tables}] capture=${cfg.captureMode} ` +
-      `poll=${cfg.pollIntervalSeconds}s api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}`,
+      `poll=${cfg.pollIntervalSeconds}s api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}` +
+      (cfg.sendSourceCommittedAt ? " source_committed_at=on" : ""),
   );
 
   try {

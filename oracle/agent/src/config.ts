@@ -47,6 +47,10 @@ export interface Config {
   batchSize: number;
   maxRecordBytes: number;
   maxDeletePercent: number;
+  // Send the commit time of the change, when the agent knows it (logminer
+  // mode only), as `sourceCommittedAt` on each operation. Off by default: a
+  // ROOTKey API that does not know the field may refuse the batch.
+  sendSourceCommittedAt: boolean;
   stateDir: string;
 }
 
@@ -266,6 +270,7 @@ export function loadConfig(env: Env = process.env): Config {
     batchSize: intEnv(env, "BATCH_SIZE", 100, 1, 100),
     maxRecordBytes: intEnv(env, "MAX_RECORD_BYTES", 1_048_576, 1024, 1_048_576),
     maxDeletePercent: intEnv(env, "MAX_DELETE_PERCENT", 20, 0, 100),
+    sendSourceCommittedAt: boolEnv(env, "SEND_SOURCE_COMMITTED_AT"),
     stateDir: (env.STATE_DIR ?? "/var/lib/rootkey-oracle").trim(),
   };
 }

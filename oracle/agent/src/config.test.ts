@@ -88,6 +88,16 @@ describe("parseTables", () => {
 });
 
 describe("loadConfig", () => {
+  it("sends the source commit time only when asked to", () => {
+    expect(loadConfig(BASE).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "false" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: " TRUE " }).sendSourceCommittedAt).toBe(true);
+    expect(() => loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "yes" })).toThrow(
+      'SEND_SOURCE_COMMITTED_AT must be "true" or "false"',
+    );
+  });
+
   it("applies defaults", () => {
     const cfg = loadConfig(BASE);
     expect(cfg).toMatchObject({
@@ -99,6 +109,7 @@ describe("loadConfig", () => {
       fullScanIntervalMinutes: 1440,
       batchSize: 100,
       maxRecordBytes: 1_048_576,
+      sendSourceCommittedAt: false,
       stateDir: "/var/lib/rootkey-oracle",
       tables: [{ schema: "HR", table: "EMPLOYEES", apiKey: "rk_conn_test" }],
     });

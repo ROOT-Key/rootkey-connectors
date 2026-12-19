@@ -11,12 +11,30 @@ export interface SourceDb {
   describeTable(schema: string, table: string, publication?: string): Promise<TableMeta>;
   // The current WAL position (the replay position on a standby).
   currentLsn(): Promise<string>;
-  // Up to `limit` rows in key order, after the key `after` (see pageSql).
-  scanPage(plan: ScanPlan, after: string[] | undefined, limit: number): Promise<Cell[][]>;
+  // Up to `limit` rows in key order, after the key `after` (see pageSql). With
+  // `withCommitTime` each row ends with its commit time — but a database that
+  // refuses to give it answers without (rows one cell shorter): a missing time
+  // must never stop a page from being delivered.
+  scanPage(
+    plan: ScanPlan,
+    after: string[] | undefined,
+    limit: number,
+    withCommitTime?: boolean,
+  ): Promise<Cell[][]>;
+  // Whether commit timestamps can be read: track_commit_timestamp is on.
+  commitTimestampsAvailable(): Promise<boolean>;
   // The current state of the rows with these keys (see lookupSql), one result
   // per read, all on one snapshot — which must already see the transactions
   // `xids` (see VISIBILITY_SQL).
-  readRows(reads: Array<{ plan: ScanPlan; keys: string[][] }>, xids: number[]): Promise<Cell[][][]>;
+  //
+  // With `version`, each row also ends with the transaction that wrote it
+  // (xmin) and, if `version.commitTime`, that transaction's commit time — which
+  // a server that refuses it (see scanPage) simply leaves out.
+  readRows(
+    reads: Array<{ plan: ScanPlan; keys: string[][] }>,
+    xids: number[],
+    version?: { commitTime: boolean },
+  ): Promise<Cell[][][]>;
   replicationInfo(publication: string): Promise<ReplicationInfo>;
   close(): Promise<void>;
 }
@@ -128,6 +146,9 @@ const INDEX_COLUMNS = `
 
 export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
   const client = await connect(cfg);
+  // Cleared for the rest of this connection once the server refuses a commit
+  // time, so a scan does not fail the same way on every page.
+  let commitTimeUsable = true;
 
   return {
     async databaseName(): Promise<string> {
@@ -185,11 +206,26 @@ export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
       return res[0][0]!;
     },
 
-    scanPage(plan, after, limit): Promise<Cell[][]> {
-      return rows(client, pageSql(plan, after === undefined, limit), after ?? []);
+    async commitTimestampsAvailable(): Promise<boolean> {
+      return (await rows(client, "SELECT current_setting('track_commit_timestamp')"))[0][0] === "on";
     },
 
-    async readRows(reads, xids): Promise<Cell[][][]> {
+    async scanPage(plan, after, limit, withCommitTime = false): Promise<Cell[][]> {
+      const values = after ?? [];
+      if (withCommitTime && commitTimeUsable) {
+        try {
+          return await rows(client, pageSql(plan, after === undefined, limit, true), values);
+        } catch (err) {
+          // 55000 (object_not_in_prerequisite_state): the setting was switched
+          // off since it was checked. Anything else is a real failure.
+          if ((err as { code?: string }).code !== "55000") throw err;
+          commitTimeUsable = false;
+        }
+      }
+      return rows(client, pageSql(plan, after === undefined, limit), values);
+    },
+
+    async readRows(reads, xids, version): Promise<Cell[][][]> {
       // Long enough to outlast an ordinary synchronous-replication round
       // trip; beyond that the cycle fails and the same WAL is read again.
       for (let attempt = 0; attempt < 50; attempt++) {
@@ -201,7 +237,9 @@ export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
             const results: Cell[][][] = [];
             for (const { plan, keys } of reads) {
               const arrays = plan.keyColumns.map((_, i) => keys.map((k) => k[i]));
-              results.push(await rows(client, lookupSql(plan), arrays));
+              const wantTime = version?.commitTime === true && commitTimeUsable;
+              const sql = lookupSql(plan, version && { commitTime: wantTime });
+              results.push(await rows(client, sql, arrays));
             }
             await client.query("COMMIT");
             return results;
@@ -209,6 +247,13 @@ export async function openSource(cfg: ConnectionConfig): Promise<SourceDb> {
           await client.query("ROLLBACK");
         } catch (err) {
           await client.query("ROLLBACK").catch(() => undefined);
+          // 55000: track_commit_timestamp was switched off since it was
+          // checked. Read again, without the time.
+          if (version?.commitTime && commitTimeUsable && (err as { code?: string }).code === "55000") {
+            commitTimeUsable = false;
+            attempt--;
+            continue;
+          }
           throw err;
         }
         await sleep(200);

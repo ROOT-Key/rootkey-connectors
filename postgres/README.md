@@ -112,6 +112,53 @@ A delete is sent as its own operation and ROOTKey marks the record deleted (`del
 
 The valve applies to deletions *inferred* by a full scan — every cycle in `scan` mode; in `logical` mode the re-read after a `TRUNCATE`, a lost slot or a column change. Individual `DELETE`s read from the WAL are facts and are always sent, however many.
 
+## What the time means
+
+ROOTKey records a version's `createdAt` as the moment **it received** the operation. The delay between the commit in your database and that moment is not visible from ROOTKey's side. With `SEND_SOURCE_COMMITTED_AT=true` the agent adds one more field to an operation when — and only when — it can know the commit time reliably:
+
+- `sourceCommittedAt` is **your database server's clock** (PostgreSQL's commit timestamp, in UTC, to the millisecond), not ROOTKey's and not the agent's.
+- It is **informational**. ROOTKey keeps its own `createdAt`; this field lets you read the gap between the two. It is not part of the row's data, is not hashed, and changes nothing about deduplication or versioning.
+- It is **never estimated**. If the agent does not know the commit time of an operation, the field is absent from that operation.
+- It is **off by default**, so an agent never sends the field to a ROOTKey deployment that does not know it. Turn it on only after your deployment accepts it (an API that does not know the field may refuse the batch with `400`, and the agent would dead-letter every record).
+- It never blocks a delivery: a time that is missing, unreadable or unavailable is dropped and the operation is sent without it.
+
+| Capture mode | Where the time comes from | When it is absent |
+|---|---|---|
+| `logical` | The commit timestamp in the transaction's Begin message in the WAL (the SQL decoding interface the agent uses returns it, and it needs no server setting), or — better — the server's own commit time of the row version read when `track_commit_timestamp = on`. See "The time is exact or absent" below. For a delete, the time of the transaction that deleted it. | The row read was written by a later transaction or a savepoint and the server keeps no commit times (`track_commit_timestamp = off`). A transaction whose message carries no timestamp (not seen in practice). Rows read by a full scan (the first run, after `TRUNCATE`, a column change or a lost slot) take the `scan` rule below. |
+| `scan` | `pg_xact_commit_timestamp(xmin)` of the row version read: the commit time of the transaction that wrote it. Needs `track_commit_timestamp = on` (changing it needs a restart). | The setting is off. Rows whose last write committed before it was switched on, or whose commit timestamp the server has since discarded (it does so as vacuum freezing advances). **Every delete**, which `scan` finds by elimination and which therefore has no commit time. |
+
+**How the capture mode changes the expected delay** between the commit and ROOTKey's `createdAt` (the request to the API comes on top):
+
+| Mode and setting | Upserts | Deletes |
+|---|---|---|
+| `scan`, default poll 300 s | up to one poll interval plus the time to read the table: **between 0 and 300 s, 150 s on average** | the same: found by the same pass |
+| `logical`, default poll 10 s | up to one poll interval plus decoding: **between 0 and 10 s, 5 s on average** | the same: read from the WAL |
+
+The poll interval is measured from the end of one cycle to the start of the next, so a cycle that takes long (a large table in `scan` mode) adds its duration to the delay.
+
+**Measured**, on PostgreSQL 16.15 on one 4-vCPU machine, with the real agent, the agent and the database on the same host, `fsync = off`, `track_commit_timestamp = on`, and a stand-in for the API that answers at once — so the numbers are the delay up to the moment the agent hands the batch over, and exclude the network and ROOTKey's own time. A writer inserted one new row every 2–6 s into each agent's own table for 15.5 minutes; every row is its own delivered record. Delay = delivery time − `sourceCommittedAt`:
+
+| Agent | Records | Mean | Median | 95th percentile | Longest |
+|---|---|---|---|---|---|
+| `scan`, 300 s (default) | 224 | 149.4 s | 150.9 s | 285.5 s | 299.3 s |
+| `scan`, 5 s (the minimum) | 236 | 2.35 s | 2.29 s | 4.67 s | 4.96 s |
+| `logical`, 10 s (default) | 237 | 4.95 s | 4.98 s | 9.66 s | 9.98 s |
+| `logical`, 5 s (the minimum) | 243 | 2.50 s | 2.46 s | 4.75 s | 5.02 s |
+
+The delays are spread evenly between zero and the interval: the mean is about half of it and the longest about all of it. Only upserts were timed; a delete is found by the same cycle and waits for it in the same way. The tables were tiny (a few hundred rows), so a `scan` cycle took milliseconds; on a large table the cycle time is added. The time itself was also checked: in every case it lay within 2 ms of the moment the writing session received the commit's acknowledgement.
+
+**What it does not show — intermediate versions.** Both modes send a row as it is when read, so a row that changes several times between two cycles arrives once. In the same run, a row updated about every 4 s was delivered as **4 versions out of 231 commits with `scan` at 300 s, 182 of 236 with `scan` at 5 s, 94 of 237 with `logical` at 10 s and 186 of 243 with `logical` at 5 s**. The delay above is that of the versions that were delivered; the versions in between never reach ROOTKey, in either mode.
+
+**The time is exact or absent.** In `logical` mode the agent reads each changed row together with the transaction that wrote it (`xmin`). The time sent is:
+
+1. the server's own commit time of that version (`pg_xact_commit_timestamp(xmin)`), when `track_commit_timestamp = on` and the server still has it; else
+2. the commit time the WAL showed for the key, **only if the row read was written by that very transaction**; else
+3. nothing.
+
+So a row changed again between the end of the WAL window and the read is never stamped with the older time: with `track_commit_timestamp = on` it carries its own commit time, without it the field is left out (the next cycle reads the same row, finds the same hash and sends nothing, so that version stays without a time). The same applies to a row written inside a savepoint (the row carries the savepoint's transaction id, the WAL the top-level one): it has a time with `track_commit_timestamp = on` and none without it. A delete carries the commit time of its transaction from the WAL. **Recommendation:** turn `track_commit_timestamp` on for `logical` too if the time matters for every row — it is what makes the savepoint and "changed again" cases exact; it needs a PostgreSQL restart. Verified on PostgreSQL 16.15 with the setting on and off, including a row rewritten between the window and the read.
+
+**Clock.** The time is as good as the database server's clock. Nothing is corrected for clock drift between the database and ROOTKey; compare the two only with that in mind.
+
 ## Reliability model
 
 - **At-least-once, no gaps.** If anything fails — database unreachable, API down, agent killed mid-cycle — nothing is confirmed and the next cycle starts from the same place. Rows already delivered are skipped by their hash.
@@ -235,6 +282,7 @@ docker compose -f docker-compose.example.yml up -d --build
 | `MAX_DELETE_PERCENT` | no | `20` | A full scan that finds more than this share of a table missing sends no delete (see [Deletes](#deletes)). `100` disables the check. |
 | `BATCH_SIZE` | no | `100` | Maximum records per request (1–100). Requests are also capped at 4 MiB. |
 | `MAX_RECORD_BYTES` | no | `1048576` | Rows larger than this are dead-lettered. Cannot exceed 1 MB. |
+| `SEND_SOURCE_COMMITTED_AT` | no | `false` | Send `sourceCommittedAt`, the commit time of each change on the database's clock, where the agent knows it (see [What the time means](#what-the-time-means)). Turn it on only once your ROOTKey deployment accepts the field. `true` or `false`. |
 | `STATE_DIR` | no | `/var/lib/rootkey-postgres` | Where hashes, the slot position and the dead-letter file are kept. Must be persistent. About 140 bytes per protected row. |
 
 `POSTGRES_TABLES` is JSON: one entry per table, names used exactly as written (so quoted, mixed-case identifiers work). In a `.env` file read by Docker Compose, an unquoted value ends at ` #` and `$NAME` is substituted: if a schema, table or column name contains either, put the whole JSON in single quotes (writing a single quote inside it as `\'`).
@@ -288,6 +336,8 @@ Content-Type: application/json
 }
 ```
 
+With `SEND_SOURCE_COMMITTED_AT=true`, an operation whose commit time is known also carries `"sourceCommittedAt": "2026-03-05T10:20:30.123Z"`.
+
 | Field | Meaning |
 |---|---|
 | `source` | Where the records come from. The ROOTKey table is determined by the API key, not by this. |
@@ -296,6 +346,7 @@ Content-Type: application/json
 | `hash` | Upserts only. SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. Doubles as the idempotency key. |
 | `scn` | A WAL position (LSN) in PostgreSQL's text form, e.g. `"16/B374D848"`. `logical` mode: the position of the change that made the agent read the row (or find it gone). Full scans: the server's WAL position when the scan started. It orders versions approximately; it is not the exact commit position of the version. |
 | `data` | Upserts only. The row: a flat object whose values are strings, numbers, booleans or `null`. |
+| `sourceCommittedAt` | Optional, informational. When the change was committed, on the database's own clock, as an ISO 8601 UTC string with milliseconds. Sent only if `SEND_SOURCE_COMMITTED_AT=true` **and** the agent knows it — see [What the time means](#what-the-time-means). Never part of `data` or of the `hash`. |
 
 A batch holds at most 100 records and is applied in array order. What the agent expects back:
 

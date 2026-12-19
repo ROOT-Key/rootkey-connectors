@@ -193,6 +193,52 @@ describe("runCycle in logminer mode", () => {
     expect(miner.close).toHaveBeenCalledTimes(1);
   });
 
+  // Three cycles: the snapshot, the one that notes the window's end, and the
+  // one that mines it and finds a change to row 1 committed at SCN 1005.
+  async function mineOneChange(sendSourceCommittedAt: boolean) {
+    const sqls: string[] = [];
+    const db = fakeDb({
+      fetchByRowIds: async (_plan, ids, withRowId) =>
+        ids.map((id) => (withRowId ? ["1005", "1", "Ana Maria", id] : ["1005", "1", "Ana Maria"])) as Cell[][],
+    });
+    let scn = 1000;
+    const miner = fakeMiner({
+      currentScn: async () => String(scn),
+      logFiles: async () => ({
+        online: [{ name: "/redo/1.log", thread: 1, sequence: 1, firstChange: "0", nextChange: "18446744073709551615" }],
+        archived: [],
+      }),
+      async *mine(_files, _from, _to, sql) {
+        sqls.push(sql);
+        const row = ["1005", 3, 0, "AAAB", "HR", "EMPLOYEES", null, null, null];
+        yield (sql.includes("COMMIT_TIMESTAMP") ? [...row, "2026-03-05T10:20:30Z"] : row) as never;
+      },
+    });
+    const config: Config = { ...cfg, tables: [cfg.tables[0]], captureMode: "logminer", sendSourceCommittedAt };
+    for (let i = 0; i < 3; i++) {
+      if (i === 2) post.mockClear();
+      expect(await runCycle(config, { ...deps(db), openMiner: async () => miner })).toBe(true);
+      scn += 10;
+    }
+    return { sqls, records: post.mock.calls.flatMap(([, , records]) => records) };
+  }
+
+  it("sends the commit time end to end in logminer mode when the setting is on", async () => {
+    const { sqls, records } = await mineOneChange(true);
+    expect(sqls).toHaveLength(1);
+    expect(sqls[0]).toContain("COMMIT_TIMESTAMP");
+    expect(records).toEqual([
+      expect.objectContaining({ operation: "upsert", key: "1", sourceCommittedAt: "2026-03-05T10:20:30.000Z" }),
+    ]);
+  });
+
+  it("sends nothing new end to end in logminer mode when the setting is off", async () => {
+    const { sqls, records } = await mineOneChange(false);
+    expect(sqls[0]).not.toContain("COMMIT_TIMESTAMP");
+    expect(records).toHaveLength(1);
+    expect(records[0]).not.toHaveProperty("sourceCommittedAt");
+  });
+
   it("fails the whole cycle, for every table, when the database is not prepared", async () => {
     const db = fakeDb();
     const miner = fakeMiner({

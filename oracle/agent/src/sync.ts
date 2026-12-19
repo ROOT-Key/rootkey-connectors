@@ -38,6 +38,10 @@ export interface SyncOptions {
   maxDeletePercent: number;
   fullScanIntervalMs: number;
   now: () => number;
+  // Send `sourceCommittedAt` with every operation whose commit time the agent
+  // knows (SEND_SOURCE_COMMITTED_AT, off by default). Capture code may always
+  // hand a time over; this is the one place that decides whether it is sent.
+  sendSourceCommittedAt?: boolean;
   retry?: RetryOptions;
   log?: Pick<Console, "log" | "warn" | "error">;
 }
@@ -90,14 +94,19 @@ export interface TableSession {
   // Deliver everything queued by offer().
   flush(): Promise<void>;
   // Mark these keys deleted in ROOTKey, each as of the SCN its row disappeared.
-  // Keys ROOTKey holds no live record for are left out.
+  // Keys ROOTKey holds no live record for are left out. A delete carries a
+  // time only when its commit is known; one found by elimination (the row was
+  // not there when the table was read) has none.
   //
   // With `historic`, a delete is also left out when the live record was read
   // at or after that SCN. Such a delete comes from the redo log and describes
   // the past: a row read later under the same key is a newer incarnation (the
   // key was re-inserted, or another row was renamed to it), and deleting it
   // would be wrong. This is what makes replaying a stretch of redo harmless.
-  sendDeletes(deletes: Array<{ key: string; scn: string }>, historic?: boolean): Promise<void>;
+  sendDeletes(
+    deletes: Array<{ key: string; scn: string; sourceCommittedAt?: string }>,
+    historic?: boolean,
+  ): Promise<void>;
 }
 
 export async function openTableSession(
@@ -107,6 +116,7 @@ export async function openTableSession(
 ): Promise<TableSession> {
   const { db, store, post } = deps;
   const log = opts.log ?? console;
+  const sendTime = opts.sendSourceCommittedAt === true;
   const name = `${table.schema}.${table.table}`;
   const plan = buildScanPlan(table, await db.describeTable(table.schema, table.table));
   const id = sourceId(opts.database, table);
@@ -140,6 +150,7 @@ export async function openTableSession(
       operation: record.operation,
       hash: record.operation === "upsert" ? record.hash : undefined,
       scn: record.scn,
+      sourceCommittedAt: record.sourceCommittedAt,
       reason,
     });
     stats.deadLettered++;
@@ -215,6 +226,14 @@ export async function openTableSession(
       stats.scanned++;
       if (generation !== undefined) writeGeneration = generation;
 
+      // The commit time describes the change, not the version: it is kept out
+      // of everything that identifies or sizes a version (the hash, the dedup
+      // below, the size limit) so that switching it on never changes what is
+      // sent, only what rides along.
+      const { sourceCommittedAt, ...bare } = record;
+      const wire: SourceRecord =
+        sendTime && sourceCommittedAt !== undefined ? { ...bare, sourceCommittedAt } : bare;
+
       if (store.getHash(id, record.key) === record.hash) {
         stats.unchanged++;
         markSeen(record.key, generation);
@@ -226,11 +245,11 @@ export async function openTableSession(
       // refused row still exists in Oracle, so it is stamped as seen: a row
       // ROOTKey holds an older version of must not be mistaken for a deleted
       // one.
-      const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
+      const bytes = Buffer.byteLength(JSON.stringify(bare), "utf-8");
       const tooLong = oversizedValue(record);
       if (bytes > opts.maxRecordBytes || tooLong !== undefined) {
         deadLetter(
-          record,
+          wire,
           tooLong !== undefined
             ? `column "${tooLong}" holds more than ${MAX_STRING_BYTES} bytes, the most the API stores in one value`
             : `record is ${bytes} bytes, above MAX_RECORD_BYTES=${opts.maxRecordBytes}`,
@@ -240,7 +259,9 @@ export async function openTableSession(
       }
 
       if (batch.length >= opts.batchSize || batchBytes + bytes > MAX_BATCH_BYTES) await flush();
-      batch.push(record);
+      // The time field adds a few dozen bytes per record, well inside the
+      // headroom between MAX_BATCH_BYTES and the API's limit.
+      batch.push(wire);
       batchBytes += bytes;
     },
 
@@ -250,10 +271,15 @@ export async function openTableSession(
       // Everything queued before these deletes has to reach ROOTKey first.
       await flush();
       const due = new Map<string, DeleteRecord>();
-      for (const { key, scn } of deletes) {
+      for (const { key, scn, sourceCommittedAt } of deletes) {
         const live = store.getLive(id, key);
         if (!live || (historic && live.scn >= BigInt(scn))) continue;
-        due.set(key, { operation: "delete", key, scn });
+        due.set(key, {
+          operation: "delete",
+          key,
+          scn,
+          ...(sendTime && sourceCommittedAt !== undefined ? { sourceCommittedAt } : {}),
+        });
       }
       const records = [...due.values()];
       for (let i = 0; i < records.length; i += opts.batchSize) {

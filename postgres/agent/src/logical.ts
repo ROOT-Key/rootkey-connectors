@@ -1,7 +1,7 @@
 import type { TableConfig } from "./config";
 import type { ChangeSlot, SourceDb } from "./postgres";
 import type { PostRecords } from "./rootkey";
-import { formatLsn, fromLookup, parseLsn } from "./schema";
+import { formatLsn, fromLookup, lookupVersion, parseLsn } from "./schema";
 import type { StateStore } from "./state";
 import {
   fullScan,
@@ -47,7 +47,9 @@ export const TOAST = Symbol("unchanged TOAST value");
 export type TupleValue = string | null | typeof TOAST;
 
 export type Message =
-  | { type: "begin"; xid: number }
+  // `committedAt`: when the transaction committed, ISO 8601 UTC — undefined if
+  // the message carries no usable timestamp.
+  | { type: "begin"; xid: number; committedAt?: string }
   | { type: "commit"; endLsn: string }
   | RelationMessage
   | { type: "insert"; relation: number; new: TupleValue[] }
@@ -113,6 +115,21 @@ function readTuple(r: Reader): TupleValue[] {
   return values;
 }
 
+// Milliseconds from the Unix epoch to PostgreSQL's (2000-01-01 UTC).
+const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
+
+// A pgoutput timestamp (microseconds since 2000-01-01 UTC) as ISO 8601, with
+// the precision of Date#toISOString. Zero is how an absent timestamp is
+// written; anything that is not a plausible calendar year is treated the same
+// way (the time is dropped, the change is not).
+export function pgTimestampToIso(micros: bigint): string | undefined {
+  if (micros === 0n || micros >= 1n << 63n) return undefined;
+  const date = new Date(PG_EPOCH_MS + Number(micros / 1000n));
+  const year = date.getUTCFullYear();
+  // A year outside 0000–9999 is not ISO 8601's four digits, and no real commit.
+  return Number.isNaN(year) || year > 9999 ? undefined : date.toISOString();
+}
+
 // Decode one message of the logical replication protocol as pgoutput writes it
 // (https://www.postgresql.org/docs/current/protocol-logicalrep-message-formats.html).
 // Only what the connector acts on is decoded; the rest is "other".
@@ -122,8 +139,8 @@ export function decodeMessage(data: Buffer): Message {
   switch (tag) {
     case "B": {
       r.int64(); // final LSN of the transaction
-      r.int64(); // commit timestamp
-      return { type: "begin", xid: r.uint32() };
+      const committedAt = pgTimestampToIso(r.int64()); // commit timestamp
+      return { type: "begin", xid: r.uint32(), committedAt };
     }
     case "C": {
       r.byte(); // flags
@@ -328,7 +345,11 @@ export interface LogicalResult {
 
 interface Pending {
   // Raw key text per key column, by JSON of that tuple.
-  keys: Map<string, { values: string[]; lsn: string }>;
+  // `committedAt`: commit time of the last transaction of the window that
+  // changed the key (the changes arrive in commit order, so the last one seen
+  // wins); undefined when that transaction's time is unknown.
+  // `xid`: that transaction, to tell whether the row read is its version.
+  keys: Map<string, { values: string[]; lsn: string; xid: number; committedAt?: string }>;
 }
 
 /**
@@ -462,6 +483,13 @@ export async function runLogical(
   // busy database cannot keep the cycle running forever.
   const upto = await slot.flushLsn();
   const chunkKeys = opts.chunkKeys ?? CHUNK_KEYS;
+  // With the setting on, the rows are read together with their version (the
+  // transaction that wrote them), so a time is only sent for the version it
+  // belongs to. Whether the server records commit times is asked once per run.
+  const version =
+    opts.sendSourceCommittedAt === true
+      ? { commitTime: await db.commitTimestampsAvailable().catch(() => false) }
+      : undefined;
 
   for (;;) {
     const relations = new Map<number, { session?: TableSession; keyIndexes: number[] }>();
@@ -482,14 +510,24 @@ export async function runLogical(
       const results = await db.readRows(
         reads.map((r) => ({ plan: r.session.plan, keys: r.entries.map((e) => e.values) })),
         [...xids],
+        version,
       );
       for (let i = 0; i < reads.length; i++) {
         const { session, entries } = reads[i];
-        const deletes: Array<{ key: string; scn: string }> = [];
+        const deletes: Array<{ key: string; scn: string; sourceCommittedAt?: string }> = [];
         for (let j = 0; j < entries.length; j++) {
-          const row = fromLookup(session.plan, results[i][j], entries[j].lsn);
-          if (row.found) await session.offer(row.record);
-          else deletes.push({ key: row.key, scn: entries[j].lsn });
+          const { lsn, xid: changedBy, committedAt } = entries[j];
+          const row = fromLookup(session.plan, results[i][j], lsn);
+          if (row.found) {
+            // Exact or absent: the server's own commit time of the version
+            // read, when it keeps one; else the WAL's time, only when the row
+            // read was written by the very transaction the WAL time belongs to
+            // (the key may have changed again after the window ended, and a
+            // subtransaction's rows carry its own id, not the WAL's).
+            const v = version ? lookupVersion(session.plan, results[i][j]) : {};
+            const at = v.commitTime ?? (v.xmin === changedBy ? committedAt : undefined);
+            await session.offer(at === undefined ? row.record : { ...row.record, sourceCommittedAt: at });
+          } else deletes.push({ key: row.key, scn: lsn, sourceCommittedAt: committedAt });
         }
         // Flushes the rows queued above first.
         await session.sendDeletes(deletes);
@@ -498,6 +536,8 @@ export async function runLogical(
       xids.clear();
       pendingCount = 0;
     };
+
+    let committedAt: string | undefined;
 
     const touch = (relation: number, tuple: TupleValue[] | undefined, lsn: string): void => {
       const rel = relations.get(relation);
@@ -518,7 +558,7 @@ export async function runLogical(
       if (!p) pending.set(rel.session, (p = { keys: new Map() }));
       const id = JSON.stringify(values);
       if (!p.keys.has(id)) pendingCount++;
-      p.keys.set(id, { values: values as string[], lsn });
+      p.keys.set(id, { values: values as string[], lsn, xid, committedAt });
       xids.add(xid);
     };
 
@@ -533,6 +573,7 @@ export async function runLogical(
       switch (message.type) {
         case "begin":
           xid = message.xid;
+          committedAt = message.committedAt;
           break;
         case "commit":
           lastCommit = message.endLsn;
