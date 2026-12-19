@@ -108,20 +108,20 @@ In `rowscn` mode a deleted row leaves nothing to find — there is no row to car
 
 ## What the time means
 
-ROOTKey records a version's `createdAt` as the moment **it received** the operation. The delay between the commit in your database and that moment is not visible from ROOTKey's side. With `SEND_SOURCE_COMMITTED_AT=true` the agent adds one more field to an operation when — and only when — it can know the commit time reliably:
+ROOTKey records a version's `createdAt` as the moment **it received** the operation. The delay between the commit in your database and that moment is not visible from ROOTKey's side. With `SEND_SOURCE_COMMITTED_AT=true` the agent adds one more field, `sourceCommittedAt`, to every operation:
 
-- `sourceCommittedAt` is **your database's clock** (the server's `SYSDATE`, converted to UTC), not ROOTKey's and not the agent's.
+- It is **your database's clock** where known (the server's `SYSDATE`, converted to UTC), not ROOTKey's.
+- **Every operation carries it; it is never absent or null.** Where the agent knows the commit time it sends that. Where it cannot — see the last column of the table below — it sends **the time the agent saw the change**, on the **agent host's clock**. That is an upper bound: the commit happened at or before it, by at most the delay described below. The payload does not say which of the two an operation carries; the table says when each applies. Keep the agent host's clock synchronised (NTP): with a clock that runs behind the database's, a "seen" time can come out earlier than the commit.
 - It is **informational**. ROOTKey keeps its own `createdAt`; this field lets you read the gap between the two. It is not part of the row's data, is not hashed, and changes nothing about deduplication or versioning.
-- It is **never estimated**. If the agent does not know the commit time of an operation, the field is absent from that operation.
 - It is **off by default**, so an agent never sends the field to a ROOTKey deployment that does not know it. Turn it on only after your deployment accepts it (an API that does not know the field may refuse the batch with `400`, and the agent would dead-letter every record).
-- It never blocks a delivery: a time that is missing, unreadable or implausible is dropped and the operation is sent without it.
+- It never blocks a delivery: a commit time that is missing, unreadable or implausible is replaced by the time the agent saw the change, and the operation is sent.
 
-| Capture mode | Where the time comes from | When it is absent |
+| Capture mode | Where the commit time comes from | When it is the time the agent saw the change instead |
 |---|---|---|
-| `logminer` | `COMMIT_TIMESTAMP` of the mined change: the commit time of the transaction that made the last change to that row (or, for a delete, that deleted it) in the window read. | A row the full scan reads (first run, after a gap or DDL) — the scan has no commit time. A change for which the redo log gives no commit time. |
-| `rowscn` | — | Always. The setting has no effect (the agent says so at start). |
+| `logminer` | `COMMIT_TIMESTAMP` of the mined change: the commit time of the transaction that made the last change to that row (or, for a delete, that deleted it) in the window read. | A row the full scan reads (first run, after a gap or DDL) — the scan has no commit time. A delete found by elimination. A change for which the redo log gives no commit time. |
+| `rowscn` | — | Always: every operation carries the time the agent saw it (the agent says so at start). In this mode that is up to one poll interval (60 s by default) after the commit for an upsert, and up to the full-scan interval (24 h by default) for a delete. |
 
-**Why `rowscn` sends no time.** `SCN_TO_TIMESTAMP(ORA_ROWSCN)` is the only candidate, and it is not reliable enough to send. From Oracle's documentation (not measured here): `ORA_ROWSCN` is tracked per block unless the table has `ROWDEPENDENCIES`, so it is an upper bound that can be later than the row's own commit — the same reason the hash filter exists; `SCN_TO_TIMESTAMP` only maps SCNs still held in `SYS.SMON_SCN_TIME` (about the last five days) and raises `ORA-08181` for older ones, which fails the whole `SELECT` unless every call is wrapped in a PL/SQL function — and the daily full scan reads rows of every age; and its resolution is about three seconds. A time that is sometimes late, sometimes missing and can stop a scan is worse than none. Deletes found by `rowscn`'s full scan are found by elimination and have no commit time either.
+**Why `rowscn` sends no commit time.** `SCN_TO_TIMESTAMP(ORA_ROWSCN)` is the only candidate, and it is not reliable enough to send. From Oracle's documentation (not measured here): `ORA_ROWSCN` is tracked per block unless the table has `ROWDEPENDENCIES`, so it is an upper bound that can be later than the row's own commit — the same reason the hash filter exists; `SCN_TO_TIMESTAMP` only maps SCNs still held in `SYS.SMON_SCN_TIME` (about the last five days) and raises `ORA-08181` for older ones, which fails the whole `SELECT` unless every call is wrapped in a PL/SQL function — and the daily full scan reads rows of every age; and its resolution is about three seconds. A time that is sometimes late, sometimes missing and can stop a scan is worse than the time the agent saw the row, which is what `rowscn` sends instead. Deletes found by `rowscn`'s full scan are found by elimination and have no commit time either. **Use `logminer` if the commit time matters.**
 
 **How the time is read in `logminer`.** `COMMIT_TIMESTAMP` is a `DATE` with no time zone, in the clock of the database server. The agent reads the server's offset from UTC in the same statement (`SYSDATE` against `SYS_EXTRACT_UTC(SYSTIMESTAMP)`, rounded to a quarter of an hour) and subtracts it, so the field is UTC to the second. Two consequences: the resolution is one second, and a change committed shortly before a daylight-saving switch of the server's operating system can be an hour off in the one cycle that straddles it (run the database server on UTC to rule that out). This conversion is covered by unit tests against a model of LogMiner and was **not** run against a live Oracle database in this change — compare one test commit with the server's clock on first use.
 
@@ -242,7 +242,7 @@ docker compose -f docker-compose.example.yml up -d --build
 | `MAX_DELETE_PERCENT` | no | `20` | A full scan that finds more than this share of a table missing sends no delete (see [Deletes](#deletes)). `100` disables the check. |
 | `BATCH_SIZE` | no | `100` | Maximum records per request (1–100). Requests are also capped at 4 MiB. |
 | `MAX_RECORD_BYTES` | no | `1048576` | Rows larger than this are dead-lettered. Cannot exceed 1 MB. |
-| `SEND_SOURCE_COMMITTED_AT` | no | `false` | `logminer` only: send `sourceCommittedAt`, the commit time of each change on the database's clock (see [What the time means](#what-the-time-means)). Turn it on only once your ROOTKey deployment accepts the field. `true` or `false`. |
+| `SEND_SOURCE_COMMITTED_AT` | no | `false` | Send `sourceCommittedAt` on every operation: the commit time on the database's clock (`logminer`), else the time the agent saw the change (see [What the time means](#what-the-time-means)). Turn it on only once your ROOTKey deployment accepts the field. `true` or `false`. |
 | `STATE_DIR` | no | `/var/lib/rootkey-oracle` | Where positions, hashes and the dead-letter file are kept. Must be persistent. About 150 bytes per protected row. |
 | `ORACLE_CONFIG_DIR` | no | — | Directory with `tnsnames.ora` / `sqlnet.ora`. |
 | `ORACLE_WALLET_DIR`, `ORACLE_WALLET_PASSWORD` / `_FILE` | no | — | Directory with `ewallet.pem`, for TLS with a wallet. |
@@ -312,7 +312,7 @@ With `SEND_SOURCE_COMMITTED_AT=true` in `logminer` mode, an operation whose comm
 | `hash` | Upserts only. SHA-256 over the row's `[column, value]` pairs sorted by column name, serialised as JSON. Doubles as the idempotency key. |
 | `scn` | Upsert: `ORA_ROWSCN` of the row when it was read — an upper bound on the SCN of the commit that produced this version. Delete: the commit SCN of the delete (`logminer`), or the watermark of the full scan that found the row gone (`rowscn`). A string: SCNs can exceed 2^53. |
 | `data` | Upserts only. The row. |
-| `sourceCommittedAt` | Optional, informational. When the change was committed, on the database's own clock, as an ISO 8601 UTC string. Sent only if `SEND_SOURCE_COMMITTED_AT=true` **and** the agent knows it — see [What the time means](#what-the-time-means). Never part of `data` or of the `hash`. |
+| `sourceCommittedAt` | Optional, informational. When the change was committed, on the database's own clock — or, where the agent cannot know that, when it saw the change — as an ISO 8601 UTC string. Sent on every operation if `SEND_SOURCE_COMMITTED_AT=true`, never otherwise — see [What the time means](#what-the-time-means). Never part of `data` or of the `hash`. |
 
 A batch holds at most 100 records and is applied in array order. What the agent expects back:
 

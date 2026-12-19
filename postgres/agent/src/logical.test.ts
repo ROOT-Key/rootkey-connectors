@@ -553,6 +553,8 @@ describe("runLogical", () => {
     const T3 = new Date("2026-03-05T10:21:00.000Z");
     const on = { sendSourceCommittedAt: true };
     const times = () => Object.fromEntries(api.sent().map((r) => [`${r.operation} ${r.key}`, r.sourceCommittedAt]));
+    // What an operation with no known commit time carries: when the agent saw it.
+    const observed = () => new Date(now).toISOString();
     // The version a row has in the table: the transaction that wrote it and,
     // where the server records them, the time that transaction committed.
     const wrote = (table: FakeTable, key: string[], xid: number, at?: Date): void => {
@@ -645,7 +647,7 @@ describe("runLogical", () => {
         expect(db.reads.every((r) => r.version === undefined)).toBe(true);
       });
 
-      it("sends nothing but the change when the transaction carries no time", async () => {
+      it("sends the time it saw the change when the transaction carries no time", async () => {
         db.commitTimestamps = false;
         await run(on);
         api.calls = [];
@@ -657,7 +659,7 @@ describe("runLogical", () => {
           ["upsert", "3"],
           ["delete", "2"],
         ]);
-        expect(api.sent().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+        expect(times()).toEqual({ "upsert 3": observed(), "delete 2": observed() });
       });
 
       it("still delivers, with the time of the WAL, when the check for commit timestamps fails", async () => {
@@ -687,7 +689,7 @@ describe("runLogical", () => {
         // The second transaction has no time of its own.
         slot.commit(502, "0/300", R_ORDERS, wal.update(1, ["1", "A"]));
         await run(on);
-        expect(times()).toEqual({ "upsert 3": T1.toISOString(), "upsert 1": undefined });
+        expect(times()).toEqual({ "upsert 3": T1.toISOString(), "upsert 1": observed() });
       });
 
       it("takes the time of the key's latest change even when that one has none", async () => {
@@ -700,7 +702,7 @@ describe("runLogical", () => {
         slot.commit(502, "0/300", R_ORDERS, wal.update(1, ["1", "A"]));
         await run(on);
         // The older time would describe a version the row no longer has.
-        expect(times()["upsert 1"]).toBeUndefined();
+        expect(times()["upsert 1"]).toBe(observed());
       });
 
       it("sends the time of a delete whose transaction is known, whatever else is in the window", async () => {
@@ -714,12 +716,12 @@ describe("runLogical", () => {
         ]);
       });
 
-      it("sends no time for a row written again after the window, when the server keeps no commit times", async () => {
+      it("sends the time it saw a row written again after the window, when the server keeps no commit times", async () => {
         // The WAL window ends before the row is read. A commit in between is
         // in the row but not in the window, so the window's time does not
-        // describe the row: the stamp is left out rather than sent early. The
-        // next cycle sees that commit, reads the same row, finds the same hash
-        // and sends nothing — the version keeps having no time.
+        // describe the row: the time it was seen is sent instead (an upper
+        // bound, never one earlier than the row). The next cycle sees that
+        // commit, reads the same row, finds the same hash and sends nothing.
         db.commitTimestamps = false;
         await run(on);
         api.calls = [];
@@ -730,7 +732,7 @@ describe("runLogical", () => {
         expect(api.sent()).toEqual([
           expect.objectContaining({ key: "1", data: { id: 1, v: "changed again after the window" } }),
         ]);
-        expect(times()["upsert 1"]).toBeUndefined();
+        expect(times()["upsert 1"]).toBe(observed());
 
         api.calls = [];
         slot.commitAt(T3, 999, "0/300", R_ORDERS, wal.update(1, ["1", "changed again after the window"]));
@@ -748,7 +750,7 @@ describe("runLogical", () => {
         expect(times()["upsert 1"]).toBe(T3.toISOString());
       });
 
-      it("sends no time for a row written by a subtransaction when the server keeps no commit times", async () => {
+      it("sends the time it saw a row written by a subtransaction when the server keeps no commit times", async () => {
         // The WAL names the top-level transaction; the row carries the id of
         // the savepoint that wrote it, so the two cannot be matched.
         db.commitTimestamps = false;
@@ -758,7 +760,7 @@ describe("runLogical", () => {
         wrote(orders, ["3"], 502);
         slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
         await run(on);
-        expect(times()).toEqual({ "upsert 3": undefined });
+        expect(times()).toEqual({ "upsert 3": observed() });
       });
 
       it("sends the time of a subtransaction's row when the server keeps commit times", async () => {

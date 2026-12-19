@@ -44,9 +44,9 @@ export interface Config {
   batchSize: number;
   maxRecordBytes: number;
   maxDeletePercent: number;
-  // Send the commit time of the change, when the agent knows it, as
-  // `sourceCommittedAt` on each operation. Off by default: a ROOTKey API that
-  // does not know the field may refuse the batch.
+  // Send `sourceCommittedAt` on each operation: the commit time of the change
+  // where the agent knows it, else the time it saw the change. Off by default:
+  // a ROOTKey API that does not know the field may refuse the batch.
   sendSourceCommittedAt: boolean;
   stateDir: string;
 }

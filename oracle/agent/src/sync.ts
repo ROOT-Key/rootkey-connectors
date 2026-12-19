@@ -38,9 +38,11 @@ export interface SyncOptions {
   maxDeletePercent: number;
   fullScanIntervalMs: number;
   now: () => number;
-  // Send `sourceCommittedAt` with every operation whose commit time the agent
-  // knows (SEND_SOURCE_COMMITTED_AT, off by default). Capture code may always
-  // hand a time over; this is the one place that decides whether it is sent.
+  // Send `sourceCommittedAt` with every operation (SEND_SOURCE_COMMITTED_AT, off
+  // by default): the commit time the capture code knows or, when it knows none,
+  // the time the agent observed the change (see `commitTime` below). Capture
+  // code may always hand a time over; this is the one place that decides
+  // whether it is sent.
   sendSourceCommittedAt?: boolean;
   retry?: RetryOptions;
   log?: Pick<Console, "log" | "warn" | "error">;
@@ -117,6 +119,11 @@ export async function openTableSession(
   const { db, store, post } = deps;
   const log = opts.log ?? console;
   const sendTime = opts.sendSourceCommittedAt === true;
+  // The time an operation carries: its commit time when the capture code knows
+  // it, else the moment the agent saw the change — never later than the
+  // delivery, and never earlier than the commit, so it is an upper bound on
+  // the commit time. The field is never absent while the setting is on.
+  const commitTime = (known?: string): string => known ?? new Date(opts.now()).toISOString();
   const name = `${table.schema}.${table.table}`;
   const plan = buildScanPlan(table, await db.describeTable(table.schema, table.table));
   const id = sourceId(opts.database, table);
@@ -231,8 +238,7 @@ export async function openTableSession(
       // below, the size limit) so that switching it on never changes what is
       // sent, only what rides along.
       const { sourceCommittedAt, ...bare } = record;
-      const wire: SourceRecord =
-        sendTime && sourceCommittedAt !== undefined ? { ...bare, sourceCommittedAt } : bare;
+      const wire: SourceRecord = sendTime ? { ...bare, sourceCommittedAt: commitTime(sourceCommittedAt) } : bare;
 
       if (store.getHash(id, record.key) === record.hash) {
         stats.unchanged++;
@@ -278,7 +284,7 @@ export async function openTableSession(
           operation: "delete",
           key,
           scn,
-          ...(sendTime && sourceCommittedAt !== undefined ? { sourceCommittedAt } : {}),
+          ...(sendTime ? { sourceCommittedAt: commitTime(sourceCommittedAt) } : {}),
         });
       }
       const records = [...due.values()];

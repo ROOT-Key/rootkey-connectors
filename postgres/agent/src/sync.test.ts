@@ -333,14 +333,15 @@ describe("source commit time (scan mode)", () => {
   };
   const upserts = () => api.sent().filter((r) => r.operation === "upsert");
   const times = () => Object.fromEntries(upserts().map((r) => [r.key, r.sourceCommittedAt]));
+  // What a row without a commit time carries: when the agent saw it (the
+  // clock of these tests).
+  const observed = () => new Date(now).toISOString();
 
   describe("Happy Path", () => {
-    it("sends the commit time of each row the server holds one for", async () => {
+    it("sends the commit time of each row the server holds one for, and the time it was seen for the others", async () => {
       stamp();
       await sync({ sendSourceCommittedAt: true });
-      expect(times()).toEqual({ "1": T1, "2": undefined, "3": T2 });
-      // Rows without a time carry no field at all, rather than a null one.
-      expect(Object.keys(upserts().find((r) => r.key === "2")!)).not.toContain("sourceCommittedAt");
+      expect(times()).toEqual({ "1": T1, "2": observed(), "3": T2 });
     });
 
     it("asks the server for the time once per page, only when it is going to be sent", async () => {
@@ -387,6 +388,7 @@ describe("source commit time (scan mode)", () => {
       // Never stored as delivered, so the row is offered again — this time
       // the server holds no time for it.
       table.commitTimes.delete(JSON.stringify(["1"]));
+      now += 5000;
       await sync({ sendSourceCommittedAt: true });
       const letters = fs
         .readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8")
@@ -394,7 +396,7 @@ describe("source commit time (scan mode)", () => {
         .split("\n")
         .map((l) => JSON.parse(l));
       expect(letters[0]).toMatchObject({ key: "1", sourceCommittedAt: T1 });
-      expect(Object.keys(letters[1])).not.toContain("sourceCommittedAt");
+      expect(letters[1]).toMatchObject({ key: "1", sourceCommittedAt: observed() });
     });
   });
 
@@ -407,14 +409,14 @@ describe("source commit time (scan mode)", () => {
       expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
     });
 
-    it("sends no time, and asks for none, when the server does not track commit timestamps", async () => {
+    it("asks for no commit time, and sends the time it saw each row, when the server does not track them", async () => {
       stamp();
       const d = deps();
       d.db.commitTimestamps = false;
       const stats = await syncTable(d, TABLE, opts({ sendSourceCommittedAt: true }));
       expect(stats).toMatchObject({ sent: 3 });
       expect(d.db.pageRequests).toEqual([false]);
-      expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+      expect(times()).toEqual({ "1": observed(), "2": observed(), "3": observed() });
     });
 
     it("delivers anyway when it cannot find out whether the server tracks them", async () => {
@@ -425,24 +427,24 @@ describe("source commit time (scan mode)", () => {
       };
       const stats = await syncTable(d, TABLE, opts({ sendSourceCommittedAt: true }));
       expect(stats).toMatchObject({ sent: 3 });
-      expect(upserts().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+      expect(times()).toEqual({ "1": observed(), "2": observed(), "3": observed() });
     });
 
-    it("drops a time that is not a date instead of sending it", async () => {
+    it("replaces a time that is not a date with the time it saw the row, instead of sending it", async () => {
       table.commitTimes.set(JSON.stringify(["1"]), "garbage");
       await sync({ sendSourceCommittedAt: true });
-      expect(times()).toEqual({ "1": undefined, "2": undefined, "3": undefined });
+      expect(times()).toEqual({ "1": observed(), "2": observed(), "3": observed() });
     });
   });
 
   describe("Edge Cases", () => {
-    it("gives a row deleted from the table no time: it is found by elimination", async () => {
+    it("gives a row deleted from the table the time it was found missing: it is found by elimination", async () => {
       stamp();
       await sync({ sendSourceCommittedAt: true });
       api.calls = [];
       table.remove(["1"]);
       await sync({ sendSourceCommittedAt: true });
-      expect(api.sent()).toEqual([{ operation: "delete", key: "1", scn: "0/AA" }]);
+      expect(api.sent()).toEqual([{ operation: "delete", key: "1", scn: "0/AA", sourceCommittedAt: observed() }]);
     });
 
     it("does not let the extra field change which rows are too large", async () => {
@@ -474,6 +476,15 @@ describe("source commit time (scan mode)", () => {
         ]);
         store.markDeleted(ID, ["9"]);
       }
+    });
+
+    it("sends the time it saw a delete that comes without one, and never an empty field", async () => {
+      const session = await openTableSession(deps(), TABLE, opts({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "9", hash: "h", scn: "0/1", data: { id: 9 } });
+      await session.sendDeletes([{ key: "9", scn: "0/2" }]);
+      expect(api.sent().filter((r) => r.operation === "delete")).toEqual([
+        { operation: "delete", key: "9", scn: "0/2", sourceCommittedAt: observed() },
+      ]);
     });
   });
 });

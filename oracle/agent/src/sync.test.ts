@@ -543,21 +543,30 @@ describe("TableSession.sendDeletes", () => {
 describe("source commit time (the shared session)", () => {
   const T1 = "2026-03-05T10:20:30.123Z";
   const all = () => posted.flatMap((p) => p.records);
+  // What an operation with no known commit time carries: when the agent saw it.
+  const observed = () => new Date(clock).toISOString();
 
   describe("Happy Path", () => {
-    it("sends the time of an upsert and of a delete it is handed, while the setting is on", async () => {
+    it("sends the time of an upsert and of a delete it is handed, and the time it saw an operation that has none", async () => {
       const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
       await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
       await session.offer({ operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } });
       await session.sendDeletes([{ key: "1", scn: "9", sourceCommittedAt: T1 }]);
       expect(all()).toEqual([
         { operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 },
-        { operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } },
+        { operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 }, sourceCommittedAt: observed() },
         { operation: "delete", key: "1", scn: "9", sourceCommittedAt: T1 },
       ]);
     });
 
-    it("writes the time into the dead-letter entry, and nothing extra without one", async () => {
+    it("sends the time it saw a delete that comes without one", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 } });
+      await session.sendDeletes([{ key: "1", scn: "9" }]);
+      expect(all().at(-1)).toEqual({ operation: "delete", key: "1", scn: "9", sourceCommittedAt: observed() });
+    });
+
+    it("writes the time into the dead-letter entry, the time it was seen when there is no other", async () => {
       post.mockRejectedValue(new PermanentError("400 bad"));
       const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
       await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
@@ -569,7 +578,7 @@ describe("source commit time (the shared session)", () => {
         .split("\n")
         .map((l) => JSON.parse(l));
       expect(letters.find((l) => l.key === "1")).toMatchObject({ sourceCommittedAt: T1 });
-      expect(Object.keys(letters.find((l) => l.key === "2"))).not.toContain("sourceCommittedAt");
+      expect(letters.find((l) => l.key === "2")).toMatchObject({ sourceCommittedAt: observed() });
     });
   });
 
@@ -583,14 +592,14 @@ describe("source commit time (the shared session)", () => {
   });
 
   describe("Edge Cases", () => {
-    it("sends none in rowscn mode even with the setting on: ORA_ROWSCN is no commit time", async () => {
+    it("sends the time it saw each row in rowscn mode: ORA_ROWSCN is no commit time", async () => {
       db.rows = [
         ["100", "1", "Ana"],
         ["120", "2", "Rui"],
       ];
       await sync({ sendSourceCommittedAt: true });
       expect(all()).toHaveLength(2);
-      expect(all().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+      expect(all().map((r) => r.sourceCommittedAt)).toEqual([observed(), observed()]);
     });
 
     it("does not let the extra field change which rows are too large", async () => {

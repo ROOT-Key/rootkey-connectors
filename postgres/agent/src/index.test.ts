@@ -83,8 +83,9 @@ describe("runCycle: source commit time", () => {
     api.calls = [];
     expect(await runCycle(config({ sendSourceCommittedAt: true }), deps())).toBe(true);
     expect(api.calls[0].records[0]).toMatchObject({ operation: "upsert", key: "1", sourceCommittedAt: AT });
-    // The other table's rows have no time on the server: no field.
-    expect(api.calls[1].records.every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    // The other table's rows have no time on the server: the time the agent
+    // saw them, so that no operation goes without one.
+    expect(api.calls[1].records.every((r) => typeof r.sourceCommittedAt === "string")).toBe(true);
   });
 
   it("sends the time end to end in logical mode", async () => {

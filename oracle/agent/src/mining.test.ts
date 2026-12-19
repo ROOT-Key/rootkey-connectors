@@ -901,6 +901,8 @@ describe("source commit time (logminer mode)", () => {
   const B = "2026-03-05T10:20:45Z";
   const C = "2026-03-05T10:20:50Z";
   const iso = (t: string): string => new Date(t).toISOString();
+  // What an operation with no known commit time carries: when the agent saw it.
+  const observed = (): string => new Date(clock).toISOString();
   const byKey = () => Object.fromEntries(posted.map((r) => [`${r.operation} ${r.key}`, r.sourceCommittedAt]));
   // The snapshot of the first cycle is not what is being tested.
   const snapshot = async (overrides: Partial<MiningOptions> = {}) => {
@@ -983,22 +985,22 @@ describe("source commit time (logminer mode)", () => {
       expect(db.rowIdReads).toEqual([false]);
     });
 
-    it("delivers a change the redo log gives no time for, without a time", async () => {
+    it("delivers a change the redo log gives no time for, with the time it saw it", async () => {
       await snapshot(on);
       employees().set("R1", employee(1, "Ana Maria", 1005));
       miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: null });
       await deliver(on);
       expect(sent).toEqual(["EMPLOYEES upsert 1"]);
-      expect("sourceCommittedAt" in posted[0]).toBe(false);
+      expect(posted[0].sourceCommittedAt).toBe(observed());
     });
 
-    it("sends a time it cannot read as nothing", async () => {
+    it("replaces a time it cannot read with the time it saw the change", async () => {
       await snapshot(on);
       employees().set("R1", employee(1, "Ana Maria", 1005));
       miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: "not a date" });
       await deliver(on);
       expect(sent).toEqual(["EMPLOYEES upsert 1"]);
-      expect("sourceCommittedAt" in posted[0]).toBe(false);
+      expect(posted[0].sourceCommittedAt).toBe(observed());
     });
   });
 
@@ -1012,21 +1014,21 @@ describe("source commit time (logminer mode)", () => {
       );
       await deliver(on);
       // The older time would describe a version the row no longer has.
-      expect("sourceCommittedAt" in posted[0]).toBe(false);
+      expect(posted[0].sourceCommittedAt).toBe(observed());
     });
 
-    it("gives a row found by the full scan no time: rowscn has none", async () => {
+    it("gives a row found by the full scan the time it saw it: rowscn has none", async () => {
       await cycle(on);
       expect(posted.length).toBeGreaterThan(0);
-      expect(posted.every((r) => !("sourceCommittedAt" in r))).toBe(true);
+      expect(posted.every((r) => r.sourceCommittedAt === observed())).toBe(true);
     });
 
-    it("gives a delete found by elimination no time", async () => {
+    it("gives a delete found by elimination the time it saw it missing", async () => {
       await snapshot(on);
       employees().delete("R2");
       miner.log.push({ commit: 1005, op: DDL, table: "EMPLOYEES", rowId: null, at: A });
       await deliver(on);
-      expect(byKey()).toEqual({ "delete 2": undefined });
+      expect(byKey()).toEqual({ "delete 2": observed() });
     });
 
     it("leaves the time out of the hash and out of the dedup", async () => {
