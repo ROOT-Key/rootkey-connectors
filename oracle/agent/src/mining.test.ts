@@ -4,6 +4,7 @@ import * as path from "path";
 import {
   buildMiningQuery,
   checkMinable,
+  COMMIT_TIME_SQL,
   LogFile,
   LogMinerDb,
   LogMinerGapError,
@@ -15,7 +16,7 @@ import {
 } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { RecordSource } from "./rootkey";
-import { buildScanPlan, Cell, ScanPlan, TableMeta, WireRecord } from "./schema";
+import { buildScanPlan, Cell, hashData, ScanPlan, SourceRecord, TableMeta, WireRecord } from "./schema";
 import { StateStore } from "./state";
 import { sourceId } from "./sync";
 
@@ -131,6 +132,16 @@ describe("buildMiningQuery", () => {
     );
   });
 
+  it("asks for the commit time only when told to, as the last column", () => {
+    const plain = buildMiningQuery([plan(EMPLOYEES)], "ORCLPDB1");
+    expect(plain).not.toContain("COMMIT_TIMESTAMP");
+    expect(buildMiningQuery([plan(EMPLOYEES)], "ORCLPDB1", false)).toBe(plain);
+    const withTime = buildMiningQuery([plan(EMPLOYEES)], "ORCLPDB1", true);
+    expect(withTime).toContain(`CASE WHEN OPERATION_CODE = 9 THEN SQL_REDO END, ${COMMIT_TIME_SQL} FROM V$LOGMNR_CONTENTS`);
+    // The database's clock has no time zone: its offset from UTC is read in the same statement.
+    expect(COMMIT_TIME_SQL).toContain("COMMIT_TIMESTAMP - ROUND((SYSDATE - CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE)) * 96) / 96");
+  });
+
   it("does not filter by container outside a multitenant root, and escapes quotes", () => {
     const odd = buildScanPlan({ schema: "O'B", table: "T", apiKey: "k" }, META.EMPLOYEES);
     const sql = buildMiningQuery([odd]);
@@ -155,6 +166,14 @@ describe("parseMiningRow", () => {
     });
   });
 
+  it("reads the commit time column when the query has one, and normalizes it", () => {
+    const row = ["120", 3, 0, "AAA", "HR", "T", "1", null, "1", null, null, "2026-03-05T10:20:30Z"];
+    expect(parseMiningRow(row, 2).committedAt).toBe("2026-03-05T10:20:30.000Z");
+    expect(parseMiningRow(row.slice(0, 11), 2).committedAt).toBeUndefined();
+    expect(parseMiningRow([...row.slice(0, 11), null], 2).committedAt).toBeUndefined();
+    expect(parseMiningRow([...row.slice(0, 11), "garbage"], 2).committedAt).toBeUndefined();
+  });
+
   it("treats the all-A ROWID of a LOB table as no ROWID", () => {
     const row = ["120", 1, 0, "AAAAAAAAAAAAAAAAAA", "HR", "T", null, null, "7", null, null];
     expect(parseMiningRow(row, 2).rowId).toBeNull();
@@ -174,6 +193,9 @@ type Change = {
   redo?: Array<string | null>;
   rollback?: boolean;
   lobSql?: string;
+  // COMMIT_TIMESTAMP as the database renders it (UTC text); null/absent when
+  // the redo log does not say.
+  at?: string | null;
 };
 
 class FakeOracle implements SourceDb {
@@ -181,6 +203,8 @@ class FakeOracle implements SourceDb {
   tables: Record<string, Map<string, Cell[]>> = { EMPLOYEES: new Map(), ASSIGNMENTS: new Map() };
   scans: string[] = [];
   fetches: string[][] = [];
+  // Whether each read by ROWID asked for the ROWID back.
+  rowIdReads: boolean[] = [];
   keyFetches: string[][][] = [];
   async databaseName(): Promise<string> {
     return "ORCLPDB1";
@@ -193,11 +217,22 @@ class FakeOracle implements SourceDb {
     this.scans.push(table);
     yield* [...this.tables[table].values()];
   }
-  async fetchByRowIds(p: ScanPlan, rowIds: string[]): Promise<Cell[][]> {
+  async consistent<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
+  async countRows(p: ScanPlan): Promise<number> {
+    return this.tables[p.table].size;
+  }
+  async *scanKeys(p: ScanPlan): AsyncIterable<Cell[]> {
+    // Rows are [scn, ...columns] and both test tables lead with their key.
+    for (const row of this.tables[p.table].values()) yield [row[1]];
+  }
+  async fetchByRowIds(p: ScanPlan, rowIds: string[], withRowId = false): Promise<Cell[][]> {
     this.fetches.push(rowIds);
+    this.rowIdReads.push(withRowId);
     return rowIds.flatMap((id) => {
       const row = this.tables[p.table].get(id);
-      return row ? [row] : [];
+      return row ? [withRowId ? [...row, id] : row] : [];
     });
   }
   async fetchByKeys(p: ScanPlan, keys: string[][]): Promise<Cell[][]> {
@@ -252,6 +287,8 @@ class FakeMiner implements LogMinerDb {
         ...(c.undo ?? [null, null]),
         ...(c.redo ?? [null, null]),
         c.lobSql ?? null,
+        // Like the database: the time column exists only if the query has it.
+        ...(sql.includes("COMMIT_TIMESTAMP") ? [c.at ?? null] : []),
       ];
     }
   }
@@ -263,6 +300,7 @@ let store: StateStore;
 let db: FakeOracle;
 let miner: FakeMiner;
 let sent: string[];
+let posted: WireRecord[];
 let post: jest.Mock;
 let log: { log: jest.Mock; warn: jest.Mock; error: jest.Mock };
 let clock: number;
@@ -310,8 +348,10 @@ beforeEach(async () => {
   db = new FakeOracle();
   miner = new FakeMiner();
   sent = [];
+  posted = [];
   post = jest.fn(async (_key: string, source: RecordSource, records: WireRecord[]) => {
     for (const r of records) sent.push(`${source.table} ${r.operation} ${r.key}`);
+    posted.push(...records);
   });
   log = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
   clock = 1_000_000;
@@ -862,5 +902,165 @@ describe("changes LogMiner reports without a ROWID (tables with LOB columns)", (
     const sql = buildMiningQuery([plan(EMPLOYEES)]);
     expect(sql).toContain("OPERATION_CODE IN (1, 2, 3, 5, 9, 255)");
     expect(sql).toContain("CASE WHEN OPERATION_CODE = 9 THEN SQL_REDO END");
+  });
+});
+
+describe("source commit time (logminer mode)", () => {
+  const on = { sendSourceCommittedAt: true };
+  const A = "2026-03-05T10:20:30Z";
+  const B = "2026-03-05T10:20:45Z";
+  const C = "2026-03-05T10:20:50Z";
+  const iso = (t: string): string => new Date(t).toISOString();
+  // What an operation with no known commit time carries: when the agent saw it.
+  const observed = (): string => new Date(clock).toISOString();
+  const byKey = () => Object.fromEntries(posted.map((r) => [`${r.operation} ${r.key}`, r.sourceCommittedAt]));
+  // The snapshot of the first cycle is not what is being tested.
+  const snapshot = async (overrides: Partial<MiningOptions> = {}) => {
+    await cycle(overrides);
+    posted = [];
+  };
+
+  describe("Happy Path", () => {
+    it("sends the commit time of the transaction behind each insert, update and delete", async () => {
+      await snapshot(on);
+      employees().set("R3", employee(3, "Eva", 1005));
+      employees().set("R1", employee(1, "Ana Maria", 1005));
+      employees().delete("R2");
+      miner.log.push(
+        { commit: 1005, op: INSERT, table: "EMPLOYEES", rowId: "R3", redo: ["3", null], at: A },
+        { commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: B },
+        { commit: 1006, op: DELETE, table: "EMPLOYEES", rowId: "R2", undo: ["2", null], at: C },
+      );
+      await deliver(on);
+      expect(byKey()).toEqual({
+        "upsert 3": iso(A),
+        "upsert 1": iso(B),
+        "delete 2": iso(C),
+      });
+      // ROOTKey is sent what it was always sent; only the field is new.
+      expect(posted[0]).toMatchObject({ operation: "upsert", key: "3", data: { ID: 3, NAME: "Eva" } });
+    });
+
+    it("uses the time of the last change that touched a row", async () => {
+      await snapshot(on);
+      employees().set("R1", employee(1, "Ana 3", 1007));
+      miner.log.push(
+        { commit: 1004, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: A },
+        { commit: 1007, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: C },
+      );
+      await deliver(on);
+      expect(byKey()).toEqual({ "upsert 1": iso(C) });
+    });
+
+    it("gives the old key's delete and the new key's row the time of the key change", async () => {
+      await snapshot(on);
+      employees().delete("R1");
+      employees().set("R9", employee(9, "Ana", 1005));
+      miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R9", undo: ["1", null], redo: ["9", null], at: B });
+      await deliver(on);
+      expect(byKey()).toEqual({ "delete 1": iso(B), "upsert 9": iso(B) });
+    });
+
+    it("matches a row read by key (a LOB table: no ROWID) to its change", async () => {
+      await snapshot(on);
+      employees().set("R3", employee(3, "Eva", 1005));
+      miner.log.push({ commit: 1005, op: INSERT, table: "EMPLOYEES", rowId: NO_ROWID, redo: ["3", null], at: A });
+      await deliver(on);
+      expect(db.keyFetches).toEqual([[["3"]]]);
+      expect(byKey()).toEqual({ "upsert 3": iso(A) });
+    });
+
+    it("asks the database for the time, and for the ROWID that lets it be matched", async () => {
+      await snapshot(on);
+      miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: A });
+      await deliver(on);
+      expect(miner.windows[0].sql).toContain(COMMIT_TIME_SQL);
+      expect(db.rowIdReads).toEqual([true]);
+    });
+  });
+
+  describe("Error Scenarios", () => {
+    it("sends no time, and asks for none, while the setting is off", async () => {
+      await snapshot();
+      employees().set("R1", employee(1, "Ana Maria", 1005));
+      miner.log.push(
+        { commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: A },
+        { commit: 1006, op: DELETE, table: "EMPLOYEES", rowId: "R2", undo: ["2", null], at: B },
+      );
+      employees().delete("R2");
+      await deliver();
+      expect(sent).toEqual(["EMPLOYEES upsert 1", "EMPLOYEES delete 2"]);
+      expect(posted.every((r) => !("sourceCommittedAt" in r))).toBe(true);
+      expect(miner.windows[0].sql).not.toContain("COMMIT_TIMESTAMP");
+      expect(db.rowIdReads).toEqual([false]);
+    });
+
+    it("delivers a change the redo log gives no time for, with the time it saw it", async () => {
+      await snapshot(on);
+      employees().set("R1", employee(1, "Ana Maria", 1005));
+      miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: null });
+      await deliver(on);
+      expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+      expect(posted[0].sourceCommittedAt).toBe(observed());
+    });
+
+    it("replaces a time it cannot read with the time it saw the change", async () => {
+      await snapshot(on);
+      employees().set("R1", employee(1, "Ana Maria", 1005));
+      miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: "not a date" });
+      await deliver(on);
+      expect(sent).toEqual(["EMPLOYEES upsert 1"]);
+      expect(posted[0].sourceCommittedAt).toBe(observed());
+    });
+  });
+
+  describe("Edge Cases", () => {
+    it("takes the time of the last change even when that one has none", async () => {
+      await snapshot(on);
+      employees().set("R1", employee(1, "Ana 3", 1007));
+      miner.log.push(
+        { commit: 1004, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: A },
+        { commit: 1007, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: null },
+      );
+      await deliver(on);
+      // The older time would describe a version the row no longer has.
+      expect(posted[0].sourceCommittedAt).toBe(observed());
+    });
+
+    it("gives a row found by the full scan the time it saw it: rowscn has none", async () => {
+      await cycle(on);
+      expect(posted.length).toBeGreaterThan(0);
+      expect(posted.every((r) => r.sourceCommittedAt === observed())).toBe(true);
+    });
+
+    it("gives a delete found by elimination the time it saw it missing", async () => {
+      await snapshot(on);
+      employees().delete("R2");
+      miner.log.push({ commit: 1005, op: DDL, table: "EMPLOYEES", rowId: null, at: A });
+      await deliver(on);
+      expect(byKey()).toEqual({ "delete 2": observed() });
+    });
+
+    it("leaves the time out of the hash and out of the dedup", async () => {
+      await snapshot(on);
+      employees().set("R1", employee(1, "Ana Maria", 1005));
+      miner.log.push({ commit: 1005, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: A });
+      await deliver(on);
+      expect(posted).toHaveLength(1);
+      expect(posted[0].sourceCommittedAt).toBe(iso(A));
+      // The hash is over the column values only.
+      const record = posted[0] as SourceRecord;
+      expect(record.hash).toBe(hashData(record.data));
+
+      // The same values committed again, at another time: ROOTKey already
+      // holds this version, so nothing is sent for it.
+      posted = [];
+      miner.log.push({ commit: 1015, op: UPDATE, table: "EMPLOYEES", rowId: "R1", at: C });
+      miner.scn = 1030;
+      await cycle(on);
+      miner.scn = 1040;
+      await cycle(on);
+      expect(posted).toEqual([]);
+    });
   });
 });

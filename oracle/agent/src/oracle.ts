@@ -10,9 +10,18 @@ export interface SourceDb {
   // Rows whose ORA_ROWSCN is greater than `fromScn`, as one read-consistent
   // result set.
   scan(sql: string, fromScn: string): AsyncIterable<Cell[]>;
+  // Reads inside one transaction that sees the database as of a single moment:
+  // what `fn` reads with scan() and countRows() is mutually consistent, which
+  // is what lets a row count be compared with the rows just read.
+  consistent<T>(fn: () => Promise<T>): Promise<T>;
+  // The number of rows the table holds now.
+  countRows(plan: ScanPlan): Promise<number>;
+  // The key columns of every row (see ScanPlan.keysSql), one array per row.
+  scanKeys(plan: ScanPlan): AsyncIterable<Cell[]>;
   // The current values of the rows at these ROWIDs, in no particular order.
-  // A ROWID that no longer holds a row simply yields nothing.
-  fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]>;
+  // A ROWID that no longer holds a row simply yields nothing. With `withRowId`
+  // each row ends with its ROWID as text.
+  fetchByRowIds(plan: ScanPlan, rowIds: string[], withRowId?: boolean): Promise<Cell[][]>;
   // The current values of the rows with these keys (canonical text of each
   // key column, in plan.keyColumns order; every key accepted by keyBinds()).
   // A key that no longer exists simply yields nothing.
@@ -56,6 +65,24 @@ export async function openSource(cfg: Config["oracle"]): Promise<SourceDb> {
     },
   };
 
+  async function* stream(sql: string, binds: Record<string, string>): AsyncIterable<Cell[]> {
+    const result = await connection.execute<Cell[]>(sql, binds, {
+      ...options,
+      resultSet: true,
+      fetchArraySize: 500,
+    });
+    const rs = result.resultSet!;
+    try {
+      for (;;) {
+        const rows = await rs.getRows(500);
+        if (rows.length === 0) break;
+        yield* rows;
+      }
+    } finally {
+      await rs.close();
+    }
+  }
+
   return {
     async databaseName(): Promise<string> {
       // CON_NAME is the PDB name in a multitenant database and the database
@@ -94,32 +121,45 @@ export async function openSource(cfg: Config["oracle"]): Promise<SourceDb> {
       };
     },
 
-    async *scan(sql: string, fromScn: string): AsyncIterable<Cell[]> {
-      const result = await connection.execute<Cell[]>(
-        sql,
-        { scn: fromScn },
-        { ...options, resultSet: true, fetchArraySize: 500 },
-      );
-      const rs = result.resultSet!;
+    async consistent<T>(fn: () => Promise<T>): Promise<T> {
+      // READ ONLY: every statement of the transaction sees the data as of the
+      // moment it began, and the transaction takes no locks and writes no undo.
+      await connection.execute("SET TRANSACTION READ ONLY");
       try {
-        for (;;) {
-          const rows = await rs.getRows(500);
-          if (rows.length === 0) break;
-          yield* rows;
-        }
+        return await fn();
       } finally {
-        await rs.close();
+        // Ends the transaction; there is nothing to keep or undo.
+        await connection.rollback();
       }
     },
 
-    async fetchByRowIds(plan: ScanPlan, rowIds: string[]): Promise<Cell[][]> {
+    async countRows(plan: ScanPlan): Promise<number> {
+      const res = await connection.execute<[number]>(plan.countSql, [], {
+        outFormat: oracledb.OUT_FORMAT_ARRAY,
+      });
+      return Number(res.rows![0][0]);
+    },
+
+    async *scanKeys(plan: ScanPlan): AsyncIterable<Cell[]> {
+      yield* stream(plan.keysSql, {});
+    },
+
+    scan(sql: string, fromScn: string): AsyncIterable<Cell[]> {
+      return stream(sql, { scn: fromScn });
+    },
+
+    async fetchByRowIds(plan: ScanPlan, rowIds: string[], withRowId = false): Promise<Cell[][]> {
       const read = async (ids: string[]): Promise<Cell[][]> => {
         const binds: Record<string, string> = {};
         ids.forEach((id, i) => {
           binds[`r${i}`] = id;
         });
         try {
-          const result = await connection.execute<Cell[]>(rowIdSql(plan, ids.length), binds, options);
+          const result = await connection.execute<Cell[]>(
+            rowIdSql(plan, ids.length, withRowId),
+            binds,
+            options,
+          );
           return result.rows ?? [];
         } catch (err) {
           // ORA-01410 "invalid ROWID": the ROWID belongs to a segment the

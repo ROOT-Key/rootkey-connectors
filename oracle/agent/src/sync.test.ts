@@ -35,6 +35,25 @@ class FakeDb implements SourceDb {
       if (BigInt(row[0] as string) > BigInt(fromScn)) yield row;
     }
   }
+  // The row count and the keys, as the real database answers them: of the rows
+  // that exist now (this fake has one table, rows are [scn, id, name]).
+  counts = 0;
+  keyScans = 0;
+  failCount: Error | undefined;
+  consistentRuns = 0;
+  async consistent<T>(fn: () => Promise<T>): Promise<T> {
+    this.consistentRuns++;
+    return fn();
+  }
+  async countRows(): Promise<number> {
+    this.counts++;
+    if (this.failCount) throw this.failCount;
+    return this.rows.length;
+  }
+  async *scanKeys(): AsyncIterable<Cell[]> {
+    this.keyScans++;
+    for (const row of this.rows) yield [row[1]];
+  }
   async fetchByRowIds(): Promise<Cell[][]> {
     return [];
   }
@@ -363,18 +382,15 @@ describe("deletes (rowscn mode)", () => {
   };
   const id = sourceId("ORCLPDB1", TABLE);
 
-  it("marks a row deleted once the next full scan no longer finds it", async () => {
+  it("marks a row deleted once a full scan no longer finds it, and sends it once", async () => {
     db.rows = rows([1, 2, 3]);
     await sync(full);
     posted = [];
 
-    // An incremental scan cannot see a deleted row: there is no row to carry
-    // an ORA_ROWSCN.
+    // Not found by an incremental scan: there is no row to carry an
+    // ORA_ROWSCN. Without the delete check the full scan is what finds it.
     db.rows = rows([1, 3]);
     clock += 1000;
-    expect(await sync(full)).toMatchObject({ mode: "incremental", deleted: 0 });
-    expect(posted).toEqual([]);
-
     const stats = await nextFullScan();
     expect(stats).toMatchObject({ mode: "full", scanned: 2, unchanged: 2, sent: 0, deleted: 1 });
     expect(posted[0].records).toEqual([{ operation: "delete", key: "2", scn: "103" }]);
@@ -505,14 +521,149 @@ describe("deletes (rowscn mode)", () => {
     expect(dead.hash).toBeUndefined();
   });
 
-  it("never detects deletes when the full scan is disabled", async () => {
+  it("does not need a full scan to find a delete", async () => {
     db.rows = rows([1, 2]);
     await sync();
     db.rows = rows([1]);
     clock += 10 * 86_400_000;
     posted = [];
-    expect(await sync()).toMatchObject({ mode: "incremental", deleted: 0 });
-    expect(posted).toEqual([]);
+    expect(await sync()).toMatchObject({ mode: "incremental", deleted: 1 });
+    expect(posted[0].records).toEqual([{ operation: "delete", key: "2", scn: "102" }]);
+  });
+});
+
+describe("delete check (rowscn mode)", () => {
+  const id = sourceId("ORCLPDB1", TABLE);
+
+  describe("Happy Path", () => {
+    it("finds a delete in the next cycle by comparing counts, then reading only the keys", async () => {
+      db.rows = rows([1, 2, 3]);
+      await sync();
+      posted = [];
+      db.rows = rows([1, 3]);
+      const stats = await sync();
+      expect(stats).toMatchObject({ mode: "incremental", scanned: 0, deleted: 1 });
+      expect(deletes()).toEqual(["2"]);
+      expect(db.keyScans).toBe(1);
+      expect(store.getHash(id, "2")).toBeUndefined();
+      // The next cycle finds nothing new.
+      posted = [];
+      await sync();
+      expect(posted).toEqual([]);
+      expect(db.keyScans).toBe(1);
+    });
+
+    it("finds a delete that happens in the same window as an insert", async () => {
+      // Row 4 arrives, row 2 goes: the totals match Oracle's only if the delete
+      // were counted — so the delete is what the comparison exposes.
+      db.rows = rows([1, 2, 3]);
+      await sync();
+      posted = [];
+      db.rows = [...rows([1, 3]), ["200", "4", "n4"]];
+      const stats = await sync();
+      expect(stats).toMatchObject({ sent: 1, deleted: 1 });
+      expect(posted.map((p) => p.records.map((r) => `${r.operation} ${r.key}`))).toEqual([
+        ["upsert 4"],
+        ["delete 2"],
+      ]);
+    });
+
+    it("reads the rows and the count in one consistent read", async () => {
+      db.rows = rows([1]);
+      await sync();
+      db.consistentRuns = 0;
+      await sync();
+      expect(db.consistentRuns).toBe(1);
+      expect(db.counts).toBeGreaterThan(0);
+    });
+
+    it("reads no keys while the counts agree", async () => {
+      db.rows = rows([1, 2, 3]);
+      await sync();
+      await sync();
+      await sync();
+      expect(db.keyScans).toBe(0);
+    });
+  });
+
+  describe("Error Scenarios", () => {
+    it("delivers the rows and reports it when the count cannot be read, and finds the delete later", async () => {
+      db.rows = rows([1, 2]);
+      await sync();
+      posted = [];
+      db.rows = [["200", "1", "changed"]];
+      db.failCount = new Error("ORA-00942: table or view does not exist");
+      const stats = await sync();
+      expect(stats).toMatchObject({ sent: 1, deleted: 0 });
+      expect(log.error).toHaveBeenCalledWith(
+        'rootkey.oracle.delete_check_failed: table=HR.EMPLOYEES reason="ORA-00942: table or view does not exist"',
+      );
+      // Once the count can be read again, the delete is found.
+      db.failCount = undefined;
+      posted = [];
+      expect(await sync()).toMatchObject({ deleted: 1 });
+      expect(deletes()).toEqual(["2"]);
+    });
+
+    it("never deletes anything when the key read fails half-way", async () => {
+      db.rows = rows([1, 2, 3]);
+      await sync();
+      posted = [];
+      db.rows = rows([1]);
+      db.scanKeys = async function* (): AsyncIterable<Cell[]> {
+        yield ["1"];
+        throw new Error("ORA-03113: end-of-file on communication channel");
+      };
+      await expect(sync()).rejects.toThrow("ORA-03113");
+      expect(posted).toEqual([]);
+      // The next attempt starts again and finds both.
+      db.scanKeys = FakeDb.prototype.scanKeys;
+      expect(await sync()).toMatchObject({ deleted: 2 });
+    });
+
+    it("holds the deletions back when a large share of the table is missing", async () => {
+      db.rows = rows(Array.from({ length: 100 }, (_, i) => i + 1));
+      await sync();
+      posted = [];
+      db.rows = db.rows.slice(0, 50);
+      expect(await sync()).toMatchObject({ deleted: 0 });
+      expect(posted).toEqual([]);
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining("rootkey.oracle.mass_delete_suspected"));
+    });
+  });
+
+  describe("Edge Cases", () => {
+    it("reads no keys when Oracle holds more rows than ROOTKey does", async () => {
+      // A row ROOTKey cannot take (dead-lettered) is in Oracle and not live in ROOTKey.
+      db.rows = [["101", "1", "n1"]];
+      await sync({ maxRecordBytes: 2048 });
+      db.rows = [
+        ["101", "1", "n1"],
+        ["150", "2", "x".repeat(5000)],
+      ];
+      expect(await sync({ maxRecordBytes: 2048 })).toMatchObject({ deadLettered: 1, deleted: 0 });
+      expect(db.keyScans).toBe(0);
+    });
+
+    it("sends a key again when it comes back after the delete", async () => {
+      db.rows = rows([1, 2]);
+      await sync();
+      db.rows = rows([1]);
+      await sync();
+      db.rows = [...rows([1]), ["150", "2", "n2"]];
+      posted = [];
+      expect(await sync()).toMatchObject({ sent: 1 });
+      expect(posted[0].records[0]).toMatchObject({ operation: "upsert", key: "2" });
+    });
+
+    it("reports a table that became empty", async () => {
+      db.rows = rows([1, 2]);
+      await sync();
+      db.rows = [];
+      posted = [];
+      expect(await sync()).toMatchObject({ deleted: 2 });
+      expect(deletes()).toEqual(["1", "2"]);
+    });
   });
 });
 
@@ -537,5 +688,85 @@ describe("TableSession.sendDeletes", () => {
     expect(posted.map((p) => p.records)).toEqual([[{ operation: "delete", key: "1", scn: "151" }]]);
     await session.sendDeletes([{ key: "2", scn: "150" }]);
     expect(deletes()).toEqual(["1", "2"]);
+  });
+});
+
+describe("source commit time (the shared session)", () => {
+  const T1 = "2026-03-05T10:20:30.123Z";
+  const all = () => posted.flatMap((p) => p.records);
+  // What an operation with no known commit time carries: when the agent saw it.
+  const observed = () => new Date(clock).toISOString();
+
+  describe("Happy Path", () => {
+    it("sends the time of an upsert and of a delete it is handed, and the time it saw an operation that has none", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.offer({ operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } });
+      await session.sendDeletes([{ key: "1", scn: "9", sourceCommittedAt: T1 }]);
+      expect(all()).toEqual([
+        { operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 },
+        { operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 }, sourceCommittedAt: observed() },
+        { operation: "delete", key: "1", scn: "9", sourceCommittedAt: T1 },
+      ]);
+    });
+
+    it("sends the time it saw a delete that comes without one", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 } });
+      await session.sendDeletes([{ key: "1", scn: "9" }]);
+      expect(all().at(-1)).toEqual({ operation: "delete", key: "1", scn: "9", sourceCommittedAt: observed() });
+    });
+
+    it("writes the time into the dead-letter entry, the time it was seen when there is no other", async () => {
+      post.mockRejectedValue(new PermanentError("400 bad"));
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.offer({ operation: "upsert", key: "2", hash: "h2", scn: "5", data: { ID: 2 } });
+      await session.flush();
+      const letters = fs
+        .readFileSync(path.join(dir, "dead-letter.jsonl"), "utf-8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(letters.find((l) => l.key === "1")).toMatchObject({ sourceCommittedAt: T1 });
+      expect(letters.find((l) => l.key === "2")).toMatchObject({ sourceCommittedAt: observed() });
+    });
+  });
+
+  describe("Error Scenarios", () => {
+    it("drops the time while the setting is off, whatever the capture code hands over", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options());
+      await session.offer({ operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 }, sourceCommittedAt: T1 });
+      await session.sendDeletes([{ key: "1", scn: "9", sourceCommittedAt: T1 }]);
+      expect(all().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+    });
+  });
+
+  describe("Edge Cases", () => {
+    it("sends the time it saw each row in rowscn mode: ORA_ROWSCN is no commit time", async () => {
+      db.rows = [
+        ["100", "1", "Ana"],
+        ["120", "2", "Rui"],
+      ];
+      await sync({ sendSourceCommittedAt: true });
+      expect(all()).toHaveLength(2);
+      expect(all().map((r) => r.sourceCommittedAt)).toEqual([observed(), observed()]);
+    });
+
+    it("does not let the extra field change which rows are too large", async () => {
+      const session = await openTableSession({ db, store, post }, TABLE, options({ sendSourceCommittedAt: true }));
+      const bare: SourceRecord = { operation: "upsert", key: "1", hash: "h", scn: "5", data: { ID: 1 } };
+      const limit = Buffer.byteLength(JSON.stringify(bare));
+      const exact = await openTableSession(
+        { db, store, post },
+        TABLE,
+        options({ sendSourceCommittedAt: true, maxRecordBytes: limit }),
+      );
+      await exact.offer({ ...bare, sourceCommittedAt: T1 });
+      await exact.flush();
+      expect(exact.stats.deadLettered).toBe(0);
+      expect(all()).toEqual([{ ...bare, sourceCommittedAt: T1 }]);
+      void session;
+    });
   });
 });

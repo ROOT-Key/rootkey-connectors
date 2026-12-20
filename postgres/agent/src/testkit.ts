@@ -23,6 +23,11 @@ export class FakeTable {
   meta: TableMeta;
   // Rows by JSON of their key texts; cells in column order.
   rows = new Map<string, Cell[]>();
+  // Commit time of the transaction that wrote each row, by the same key as
+  // `rows`; absent for a row whose time the server does not hold.
+  commitTimes = new Map<string, string>();
+  // The transaction that wrote each row's current version, by JSON of its key.
+  xmins = new Map<string, number>();
 
   constructor(columns: ColumnMeta[], primaryKey: string[], extra: Partial<TableMeta> = {}) {
     this.meta = {
@@ -53,7 +58,7 @@ export class FakeTable {
     return this;
   }
 
-  page(plan: ScanPlan, after: string[] | undefined, limit: number): Cell[][] {
+  page(plan: ScanPlan, after: string[] | undefined, limit: number, withCommitTime = false): Cell[][] {
     const compare = (a: string[], b: string[]): number => {
       for (let i = 0; i < a.length; i++) {
         const x = Number(a[i]);
@@ -68,18 +73,37 @@ export class FakeTable {
       .filter((r) => after === undefined || compare(r.key, after) > 0)
       .sort((a, b) => compare(a.key, b.key))
       .slice(0, limit)
-      .map((r) => [...r.cells, ...r.key]);
+      .map((r) => [
+        ...r.cells,
+        ...r.key,
+        ...(withCommitTime ? [this.commitTimes.get(JSON.stringify(r.key)) ?? null] : []),
+      ]);
   }
 
-  lookup(plan: ScanPlan, keys: string[][]): Cell[][] {
+  lookup(plan: ScanPlan, keys: string[][], version?: { commitTime: boolean }): Cell[][] {
     return keys.map((key) => {
+      const row = this.lookupOne(plan, key);
+      if (!version) return row;
+      // The row's version: the transaction that wrote it (xmin) and, if asked
+      // for, that transaction's commit time (null when unknown).
+      const id = JSON.stringify(key);
+      return [
+        ...row,
+        this.xmins.get(id) === undefined ? null : String(this.xmins.get(id)),
+        ...(version.commitTime ? [this.commitTimes.get(id) ?? null] : []),
+      ];
+    });
+  }
+
+  private lookupOne(plan: ScanPlan, key: string[]): Cell[] {
+    {
       const cells = [...this.rows.values()].find(
         (c) => JSON.stringify(this.keyOf(plan, c)) === JSON.stringify(key),
       );
       return cells
         ? ["true", ...key, ...cells]
         : ["false", ...key, ...plan.columns.map(() => null)];
-    });
+    }
   }
 }
 
@@ -87,7 +111,13 @@ export interface FakeDb extends SourceDb {
   tables: Record<string, FakeTable>;
   info: ReplicationInfo;
   pages: number;
-  reads: Array<{ table: string; keys: string[][]; xids: number[] }>;
+  // Whether the fake server has track_commit_timestamp on, and the
+  // withCommitTime flag of every page asked for.
+  commitTimestamps: boolean;
+  // The planner's row estimate per "schema.table"; none when absent.
+  estimates: Record<string, number>;
+  pageRequests: boolean[];
+  reads: Array<{ table: string; keys: string[][]; xids: number[]; version?: { commitTime: boolean } }>;
   closed: boolean;
 }
 
@@ -101,6 +131,9 @@ export function fakeDb(tables: Record<string, FakeTable>): FakeDb {
       publication: { insert: true, update: true, delete: true, truncate: true, viaRoot: true },
     },
     pages: 0,
+    commitTimestamps: true,
+    estimates: {},
+    pageRequests: [],
     reads: [],
     closed: false,
     async databaseName() {
@@ -121,15 +154,22 @@ export function fakeDb(tables: Record<string, FakeTable>): FakeDb {
     async currentLsn() {
       return "0/AA";
     },
-    async scanPage(plan, after, limit) {
-      db.pages++;
-      return tables[`${plan.schema}.${plan.table}`].page(plan, after, limit);
+    async commitTimestampsAvailable() {
+      return db.commitTimestamps;
     },
-    async readRows(reads, xids) {
+    async estimatedRows(schema, table) {
+      return db.estimates[`${schema}.${table}`];
+    },
+    async scanPage(plan, after, limit, withCommitTime = false) {
+      db.pages++;
+      db.pageRequests.push(withCommitTime);
+      return tables[`${plan.schema}.${plan.table}`].page(plan, after, limit, withCommitTime);
+    },
+    async readRows(reads, xids, version) {
       return reads.map(({ plan, keys }) => {
         const name = `${plan.schema}.${plan.table}`;
-        db.reads.push({ table: name, keys, xids });
-        return tables[name].lookup(plan, keys);
+        db.reads.push({ table: name, keys, xids, version });
+        return tables[name].lookup(plan, keys, version);
       });
     },
     async replicationInfo() {
@@ -215,7 +255,15 @@ function tuple(values: Tuple): Buffer {
 }
 
 export const wal = {
-  begin: (xid: number): Buffer => Buffer.concat([Buffer.from("B"), int64(0n), int64(0n), int32(xid)]),
+  // `committedAt`: the commit timestamp of the transaction, as a Date (written
+  // the way pgoutput does, microseconds since 2000-01-01 UTC); 0 when omitted.
+  begin: (xid: number, committedAt?: Date): Buffer =>
+    Buffer.concat([
+      Buffer.from("B"),
+      int64(0n),
+      int64(committedAt === undefined ? 0n : BigInt(committedAt.getTime() - Date.UTC(2000, 0, 1)) * 1000n),
+      int32(xid),
+    ]),
   commit: (endLsn: string): Buffer =>
     Buffer.concat([Buffer.from("C"), int8(0), int64(0n), int64(parseLsn(endLsn)), int64(0n)]),
   relation: (id: number, schema: string, table: string, columns: string[]): Buffer =>
@@ -258,6 +306,8 @@ export interface FakeSlot extends ChangeSlot {
   failAdvance?: Error;
   // Append a transaction: BEGIN, the messages, COMMIT.
   commit(xid: number, endLsn: string, ...messages: Buffer[]): void;
+  // The same, for a transaction that committed at a known time.
+  commitAt(committedAt: Date, xid: number, endLsn: string, ...messages: Buffer[]): void;
 }
 
 export function fakeSlot(): FakeSlot {
@@ -270,7 +320,10 @@ export function fakeSlot(): FakeSlot {
     windows: 0,
     closed: false,
     commit(xid, endLsn, ...messages) {
-      slot.log.push({ endLsn, messages: [wal.begin(xid), ...messages, wal.commit(endLsn)] });
+      slot.commitAt(undefined as unknown as Date, xid, endLsn, ...messages);
+    },
+    commitAt(committedAt, xid, endLsn, ...messages) {
+      slot.log.push({ endLsn, messages: [wal.begin(xid, committedAt), ...messages, wal.commit(endLsn)] });
       if (parseLsn(endLsn) > parseLsn(slot.flushed)) slot.flushed = endLsn;
     },
     async status() {

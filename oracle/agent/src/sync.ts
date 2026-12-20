@@ -6,6 +6,7 @@ import type { PostRecords, RecordSource } from "./rootkey";
 import {
   buildScanPlan,
   DeleteRecord,
+  keyFromText,
   MAX_STRING_BYTES,
   oversizedValue,
   ScanPlan,
@@ -19,6 +20,7 @@ import type { StateStore, TableState } from "./state";
 export const EVENT_DEAD_LETTER = "rootkey.record.dead_letter";
 export const EVENT_COLUMN_SKIPPED = "rootkey.oracle.column_skipped";
 export const EVENT_MASS_DELETE = "rootkey.oracle.mass_delete_suspected";
+export const EVENT_DELETE_CHECK_FAILED = "rootkey.oracle.delete_check_failed";
 
 // Upper bound on one request body, on top of the record count. The count alone
 // would let a batch of 100 near-1 MB rows become a 100 MB request.
@@ -38,6 +40,12 @@ export interface SyncOptions {
   maxDeletePercent: number;
   fullScanIntervalMs: number;
   now: () => number;
+  // Send `sourceCommittedAt` with every operation (SEND_SOURCE_COMMITTED_AT, off
+  // by default): the commit time the capture code knows or, when it knows none,
+  // the time the agent observed the change (see `commitTime` below). Capture
+  // code may always hand a time over; this is the one place that decides
+  // whether it is sent.
+  sendSourceCommittedAt?: boolean;
   retry?: RetryOptions;
   log?: Pick<Console, "log" | "warn" | "error">;
 }
@@ -90,14 +98,19 @@ export interface TableSession {
   // Deliver everything queued by offer().
   flush(): Promise<void>;
   // Mark these keys deleted in ROOTKey, each as of the SCN its row disappeared.
-  // Keys ROOTKey holds no live record for are left out.
+  // Keys ROOTKey holds no live record for are left out. A delete carries a
+  // time only when its commit is known; one found by elimination (the row was
+  // not there when the table was read) has none.
   //
   // With `historic`, a delete is also left out when the live record was read
   // at or after that SCN. Such a delete comes from the redo log and describes
   // the past: a row read later under the same key is a newer incarnation (the
   // key was re-inserted, or another row was renamed to it), and deleting it
   // would be wrong. This is what makes replaying a stretch of redo harmless.
-  sendDeletes(deletes: Array<{ key: string; scn: string }>, historic?: boolean): Promise<void>;
+  sendDeletes(
+    deletes: Array<{ key: string; scn: string; sourceCommittedAt?: string }>,
+    historic?: boolean,
+  ): Promise<void>;
 }
 
 export async function openTableSession(
@@ -107,6 +120,12 @@ export async function openTableSession(
 ): Promise<TableSession> {
   const { db, store, post } = deps;
   const log = opts.log ?? console;
+  const sendTime = opts.sendSourceCommittedAt === true;
+  // The time an operation carries: its commit time when the capture code knows
+  // it, else the moment the agent saw the change — never later than the
+  // delivery, and never earlier than the commit, so it is an upper bound on
+  // the commit time. The field is never absent while the setting is on.
+  const commitTime = (known?: string): string => known ?? new Date(opts.now()).toISOString();
   const name = `${table.schema}.${table.table}`;
   const plan = buildScanPlan(table, await db.describeTable(table.schema, table.table));
   const id = sourceId(opts.database, table);
@@ -140,6 +159,7 @@ export async function openTableSession(
       operation: record.operation,
       hash: record.operation === "upsert" ? record.hash : undefined,
       scn: record.scn,
+      sourceCommittedAt: record.sourceCommittedAt,
       reason,
     });
     stats.deadLettered++;
@@ -215,6 +235,13 @@ export async function openTableSession(
       stats.scanned++;
       if (generation !== undefined) writeGeneration = generation;
 
+      // The commit time describes the change, not the version: it is kept out
+      // of everything that identifies or sizes a version (the hash, the dedup
+      // below, the size limit) so that switching it on never changes what is
+      // sent, only what rides along.
+      const { sourceCommittedAt, ...bare } = record;
+      const wire: SourceRecord = sendTime ? { ...bare, sourceCommittedAt: commitTime(sourceCommittedAt) } : bare;
+
       if (store.getHash(id, record.key) === record.hash) {
         stats.unchanged++;
         markSeen(record.key, generation);
@@ -226,11 +253,11 @@ export async function openTableSession(
       // refused row still exists in Oracle, so it is stamped as seen: a row
       // ROOTKey holds an older version of must not be mistaken for a deleted
       // one.
-      const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
+      const bytes = Buffer.byteLength(JSON.stringify(bare), "utf-8");
       const tooLong = oversizedValue(record);
       if (bytes > opts.maxRecordBytes || tooLong !== undefined) {
         deadLetter(
-          record,
+          wire,
           tooLong !== undefined
             ? `column "${tooLong}" holds more than ${MAX_STRING_BYTES} bytes, the most the API stores in one value`
             : `record is ${bytes} bytes, above MAX_RECORD_BYTES=${opts.maxRecordBytes}`,
@@ -240,7 +267,9 @@ export async function openTableSession(
       }
 
       if (batch.length >= opts.batchSize || batchBytes + bytes > MAX_BATCH_BYTES) await flush();
-      batch.push(record);
+      // The time field adds a few dozen bytes per record, well inside the
+      // headroom between MAX_BATCH_BYTES and the API's limit.
+      batch.push(wire);
       batchBytes += bytes;
     },
 
@@ -250,10 +279,15 @@ export async function openTableSession(
       // Everything queued before these deletes has to reach ROOTKey first.
       await flush();
       const due = new Map<string, DeleteRecord>();
-      for (const { key, scn } of deletes) {
+      for (const { key, scn, sourceCommittedAt } of deletes) {
         const live = store.getLive(id, key);
         if (!live || (historic && live.scn >= BigInt(scn))) continue;
-        due.set(key, { operation: "delete", key, scn });
+        due.set(key, {
+          operation: "delete",
+          key,
+          scn,
+          ...(sendTime ? { sourceCommittedAt: commitTime(sourceCommittedAt) } : {}),
+        });
       }
       const records = [...due.values()];
       for (let i = 0; i < records.length; i += opts.batchSize) {
@@ -261,6 +295,53 @@ export async function openTableSession(
       }
     },
   };
+}
+
+/**
+ * Mark deleted every row ROOTKey holds that the pass with this `generation` did
+ * not see, unless that is so many rows that it is more likely an accident than
+ * an intent (see MAX_DELETE_PERCENT). Shared by the full scan and the key pass
+ * of the delete check: both stamp what exists and leave the rest to this.
+ */
+async function eliminateUnseen(
+  deps: SyncDeps,
+  session: TableSession,
+  opts: SyncOptions,
+  generation: number,
+  watermark: string,
+): Promise<void> {
+  const { store } = deps;
+  const log = opts.log ?? console;
+  const { id, name } = session;
+  const known = store.countLive(id);
+  const gone = store.countUnseen(id, generation);
+  if (gone > 0) {
+    // A table that suddenly lost a large share of its rows is far more often
+    // an accident — a TRUNCATE, a failed load, ORACLE_TABLES pointing at the
+    // wrong schema — than an intent to delete them. ROOTKey is the recovery
+    // copy for exactly that case, so the deletions are held back until an
+    // operator confirms them by raising MAX_DELETE_PERCENT.
+    const suspicious =
+      opts.maxDeletePercent < 100 &&
+      known >= MASS_DELETE_MIN_ROWS &&
+      gone * 100 > known * opts.maxDeletePercent;
+    if (suspicious) {
+      log.error(
+        `${EVENT_MASS_DELETE}: table=${name} missing=${gone} known=${known} ` +
+          `max_delete_percent=${opts.maxDeletePercent} — no deletion was sent`,
+      );
+    } else {
+      // Paged by key, so a dead-lettered delete (still unseen, still live) is
+      // stepped over instead of being fetched again forever.
+      let after = "";
+      for (;;) {
+        const keys = store.listUnseen(id, generation, after, opts.batchSize);
+        if (keys.length === 0) break;
+        await session.sendDeletes(keys.map((key) => ({ key, scn: watermark })));
+        after = keys[keys.length - 1];
+      }
+    }
+  }
 }
 
 /**
@@ -309,35 +390,7 @@ export async function fullScan(
   await session.flush();
   const watermark = maxScn.toString();
 
-  const known = store.countLive(id);
-  const gone = store.countUnseen(id, generation);
-  if (gone > 0) {
-    // A table that suddenly lost a large share of its rows is far more often
-    // an accident — a TRUNCATE, a failed load, ORACLE_TABLES pointing at the
-    // wrong schema — than an intent to delete them. ROOTKey is the recovery
-    // copy for exactly that case, so the deletions are held back until an
-    // operator confirms them by raising MAX_DELETE_PERCENT.
-    const suspicious =
-      opts.maxDeletePercent < 100 &&
-      known >= MASS_DELETE_MIN_ROWS &&
-      gone * 100 > known * opts.maxDeletePercent;
-    if (suspicious) {
-      log.error(
-        `${EVENT_MASS_DELETE}: table=${name} missing=${gone} known=${known} ` +
-          `max_delete_percent=${opts.maxDeletePercent} — no deletion was sent`,
-      );
-    } else {
-      // Paged by key, so a dead-lettered delete (still unseen, still live) is
-      // stepped over instead of being fetched again forever.
-      let after = "";
-      for (;;) {
-        const keys = store.listUnseen(id, generation, after, opts.batchSize);
-        if (keys.length === 0) break;
-        await session.sendDeletes(keys.map((key) => ({ key, scn: watermark })));
-        after = keys[keys.length - 1];
-      }
-    }
-  }
+  await eliminateUnseen(deps, session, opts, generation, watermark);
 
   // A full scan saw every row, so its maximum is the true high-water mark even
   // if that is lower than before (SCNs reset by a restore).
@@ -362,8 +415,12 @@ export async function fullScan(
  * ORA_ROWSCN is a conservative upper bound, so the scan can return rows that
  * did not change; the stored per-row hash filters those out.
  *
- * A deleted row has no ORA_ROWSCN to find it by, so deletions are only
- * discovered by the periodic full scan (see fullScan).
+ * A deleted row has no ORA_ROWSCN to find it by, so every cycle compares the
+ * number of rows Oracle holds with the number ROOTKey holds live (see
+ * detectDeletes): any row ROOTKey holds that Oracle no longer has makes the
+ * second larger, and only then are the keys read to say which rows went. The
+ * periodic full scan remains as the integrity net, not as the way deletes are
+ * found.
  *
  * Delivery is at-least-once: a row's hash is stored only after ROOTKey accepted
  * it, and the watermark only advances after the whole scan succeeded. If
@@ -389,18 +446,76 @@ export async function syncTable(
     return fullScan(deps, session, opts);
   }
 
+  // The rows and the row count are read in one transaction, so the count
+  // describes exactly the table the rows were read from: a row inserted in
+  // between could otherwise hide a missed delete, for as long as the table
+  // keeps being inserted into.
   let maxScn = 0n;
-  for await (const row of db.scan(plan.sql, state.watermark)) {
-    const record = toRecord(plan, row);
-    const scn = BigInt(record.scn);
-    if (scn > maxScn) maxScn = scn;
-    await session.offer(record);
-  }
+  let remoteRows: number | undefined;
+  await db.consistent(async () => {
+    for await (const row of db.scan(plan.sql, state.watermark!)) {
+      const record = toRecord(plan, row);
+      const scn = BigInt(record.scn);
+      if (scn > maxScn) maxScn = scn;
+      await session.offer(record);
+    }
+    try {
+      remoteRows = await db.countRows(plan);
+    } catch (err) {
+      // The rows are what matters most; a count that cannot be read must not
+      // stop them from being delivered. Deletes then wait for the full scan.
+      (opts.log ?? console).error(
+        `${EVENT_DELETE_CHECK_FAILED}: table=${session.name} reason="${err instanceof Error ? err.message : String(err)}"`,
+      );
+    }
+  });
   await session.flush();
 
   // An incremental scan that returned nothing leaves the watermark where it was.
   const watermark = maxScn > 0n ? maxScn.toString() : state.watermark;
   store.setTable(id, { ...store.getTable(id), watermark });
   stats.watermark = watermark;
+
+  if (remoteRows !== undefined) await detectDeletes(deps, session, opts, remoteRows, watermark);
   return stats;
+}
+
+/**
+ * Find the rows deleted since the last cycle without reading the table.
+ *
+ * After the cycle's rows are delivered, ROOTKey holds every row Oracle holds —
+ * and, if a delete was missed, rows Oracle no longer has. So when Oracle holds
+ * fewer rows than ROOTKey holds live, something was deleted, and only then are
+ * the keys (an index, not the table) read to say which. When the counts are
+ * equal — or Oracle holds more, rows ROOTKey could not take (dead-lettered) or
+ * that arrived after the rows were read — there is nothing to find.
+ */
+async function detectDeletes(
+  deps: SyncDeps,
+  session: TableSession,
+  opts: SyncOptions,
+  remoteRows: number,
+  watermark: string,
+): Promise<void> {
+  const { db, store } = deps;
+  const { id, plan } = session;
+  if (store.countLive(id) <= remoteRows) return;
+
+  // Same bookkeeping as a full scan: the generation is persisted first, every
+  // key that exists is stamped with it, and what is left unstamped is gone. A
+  // pass that fails half-way never reaches the comparison.
+  const state = store.getTable(id);
+  const generation = state.scanGeneration + 1;
+  store.setTable(id, { ...state, scanGeneration: generation });
+
+  let seen: string[] = [];
+  for await (const row of db.scanKeys(plan)) {
+    seen.push(keyFromText(plan, row.map((cell) => (cell === null || cell === undefined ? null : String(cell)))));
+    if (seen.length >= SEEN_BATCH) {
+      store.markSeen(id, seen, generation);
+      seen = [];
+    }
+  }
+  if (seen.length > 0) store.markSeen(id, seen, generation);
+  await eliminateUnseen(deps, session, opts, generation, watermark);
 }

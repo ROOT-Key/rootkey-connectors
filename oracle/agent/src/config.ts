@@ -47,6 +47,11 @@ export interface Config {
   batchSize: number;
   maxRecordBytes: number;
   maxDeletePercent: number;
+  // Send `sourceCommittedAt` on each operation: the commit time of the change
+  // where the agent knows it (logminer mode), else the time it saw the change.
+  // Off by default: a ROOTKey API that does not know the field may refuse the
+  // batch.
+  sendSourceCommittedAt: boolean;
   stateDir: string;
 }
 
@@ -252,7 +257,9 @@ export function loadConfig(env: Env = process.env): Config {
     },
     databaseLabel: env.ORACLE_DATABASE_LABEL?.trim() || undefined,
     tables: parseTables(requireEnv(env, "ORACLE_TABLES"), readSecret(env, "ROOTKEY_API_KEY", false)),
-    pollIntervalSeconds: intEnv(env, "POLL_INTERVAL_SECONDS", 60, 5, 86_400),
+    // At most five minutes: the interval is the delay of every change
+    // (README → "What the time means").
+    pollIntervalSeconds: intEnv(env, "POLL_INTERVAL_SECONDS", 60, 5, 300),
     // In logminer mode the redo stream already carries every change, deletes
     // included; the periodic full scan is opt-in there.
     fullScanIntervalMinutes: intEnv(
@@ -266,6 +273,7 @@ export function loadConfig(env: Env = process.env): Config {
     batchSize: intEnv(env, "BATCH_SIZE", 100, 1, 100),
     maxRecordBytes: intEnv(env, "MAX_RECORD_BYTES", 1_048_576, 1024, 1_048_576),
     maxDeletePercent: intEnv(env, "MAX_DELETE_PERCENT", 20, 0, 100),
+    sendSourceCommittedAt: boolEnv(env, "SEND_SOURCE_COMMITTED_AT"),
     stateDir: (env.STATE_DIR ?? "/var/lib/rootkey-oracle").trim(),
   };
 }

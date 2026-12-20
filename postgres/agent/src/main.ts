@@ -1,7 +1,8 @@
 import { loadConfig } from "./config";
-import { runForever } from "./index";
+import { checkScanSizes, runForever } from "./index";
 import { openSlot, openSource } from "./postgres";
-import { postRecords } from "./rootkey";
+import { postRecords, RecordSource } from "./rootkey";
+import type { WireRecord } from "./schema";
 import { StateStore } from "./state";
 
 async function main(): Promise<void> {
@@ -22,26 +23,27 @@ async function main(): Promise<void> {
   const tables = cfg.tables.map((t) => `${t.schema}.${t.table}`).join(", ");
   console.log(
     `ROOTKey PostgreSQL connector started: tables=[${tables}] capture=${cfg.captureMode} ` +
-      `poll=${cfg.pollIntervalSeconds}s api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}`,
+      `poll=${cfg.pollIntervalSeconds}s api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}` +
+      (cfg.sendSourceCommittedAt ? " source_committed_at=on" : ""),
   );
 
   try {
-    await runForever(
-      cfg,
-      {
-        openSource: () => openSource(cfg.postgres),
-        store,
-        openSlot: () => openSlot(cfg.replication),
-        post: (apiKey, source, records) =>
-          postRecords(
-            { apiUrl: cfg.rootkeyApiUrl, recordsPath: cfg.rootkeyRecordsPath },
-            apiKey,
-            source,
-            records,
-          ),
-      },
-      stop.signal,
-    );
+    const deps = {
+      openSource: () => openSource(cfg.postgres),
+      store,
+      openSlot: () => openSlot(cfg.replication),
+      post: (apiKey: string, source: RecordSource, records: WireRecord[]) =>
+        postRecords(
+          { apiUrl: cfg.rootkeyApiUrl, recordsPath: cfg.rootkeyRecordsPath },
+          apiKey,
+          source,
+          records,
+        ),
+    };
+    // Before the first cycle: scan mode over tables too large for it is worth
+    // knowing now, not after the first long cycle.
+    await checkScanSizes(cfg, deps);
+    await runForever(cfg, deps, stop.signal);
   } finally {
     store.close();
   }

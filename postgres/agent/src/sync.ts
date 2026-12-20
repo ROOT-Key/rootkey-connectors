@@ -9,6 +9,7 @@ import {
   MAX_STRING_BYTES,
   oversizedValue,
   pageCursor,
+  rowCommitTime,
   ScanPlan,
   SourceRecord,
   TableMeta,
@@ -43,6 +44,12 @@ export interface SyncOptions {
   maxDeletePercent: number;
   fullScanIntervalMs: number;
   now: () => number;
+  // Send `sourceCommittedAt` with every operation (SEND_SOURCE_COMMITTED_AT, off
+  // by default): the commit time the capture code knows or, when it knows none,
+  // the time the agent observed the change (see `commitTime` below). Capture
+  // code may always hand a time over; this is the one place that decides
+  // whether it is sent.
+  sendSourceCommittedAt?: boolean;
   // Logical mode: the publication the tables must be part of.
   publication?: string;
   pageRows?: number;
@@ -100,8 +107,10 @@ export interface TableSession {
   // Deliver everything queued by offer().
   flush(): Promise<void>;
   // Mark these keys deleted in ROOTKey. Keys ROOTKey holds no live record for
-  // are left out, which is what makes a replayed delete harmless.
-  sendDeletes(deletes: Array<{ key: string; scn: string }>): Promise<void>;
+  // are left out, which is what makes a replayed delete harmless. A delete
+  // carries a time only when its commit is known; one found by elimination
+  // (the row was not there when the table was read) has none.
+  sendDeletes(deletes: Array<{ key: string; scn: string; sourceCommittedAt?: string }>): Promise<void>;
 }
 
 export async function openTableSession(
@@ -111,6 +120,12 @@ export async function openTableSession(
 ): Promise<TableSession> {
   const { db, store, post } = deps;
   const log = opts.log ?? console;
+  const sendTime = opts.sendSourceCommittedAt === true;
+  // The time an operation carries: its commit time when the capture code knows
+  // it, else the moment the agent saw the change — never later than the
+  // delivery, and never earlier than the commit, so it is an upper bound on
+  // the commit time. The field is never absent while the setting is on.
+  const commitTime = (known?: string): string => known ?? new Date(opts.now()).toISOString();
   const name = `${table.schema}.${table.table}`;
   const meta = await db.describeTable(table.schema, table.table, opts.publication);
   const plan = buildScanPlan(table, meta);
@@ -144,6 +159,7 @@ export async function openTableSession(
       operation: record.operation,
       hash: record.operation === "upsert" ? record.hash : undefined,
       scn: record.scn,
+      sourceCommittedAt: record.sourceCommittedAt,
       reason,
     });
     stats.deadLettered++;
@@ -220,6 +236,13 @@ export async function openTableSession(
       stats.scanned++;
       if (generation !== undefined) writeGeneration = generation;
 
+      // The commit time describes the change, not the version: it is kept out
+      // of everything that identifies or sizes a version (the hash, the dedup
+      // below, the size limit) so that switching it on never changes what is
+      // sent, only what rides along.
+      const { sourceCommittedAt, ...bare } = record;
+      const wire: SourceRecord = sendTime ? { ...bare, sourceCommittedAt: commitTime(sourceCommittedAt) } : bare;
+
       if (store.getHash(id, record.key) === record.hash) {
         stats.unchanged++;
         markSeen(record.key, generation);
@@ -231,11 +254,11 @@ export async function openTableSession(
       // refused row still exists in PostgreSQL, so it is stamped as seen: a
       // row ROOTKey holds an older version of must not be mistaken for a
       // deleted one.
-      const bytes = Buffer.byteLength(JSON.stringify(record), "utf-8");
+      const bytes = Buffer.byteLength(JSON.stringify(bare), "utf-8");
       const tooLong = oversizedValue(record);
       if (bytes > opts.maxRecordBytes || tooLong !== undefined) {
         deadLetter(
-          record,
+          wire,
           tooLong !== undefined
             ? `column "${tooLong}" holds more than ${MAX_STRING_BYTES} bytes, the most the API stores in one value`
             : `record is ${bytes} bytes, above MAX_RECORD_BYTES=${opts.maxRecordBytes}`,
@@ -245,7 +268,9 @@ export async function openTableSession(
       }
 
       if (batch.length >= opts.batchSize || batchBytes + bytes > MAX_BATCH_BYTES) await flush();
-      batch.push(record);
+      // The time field adds a few dozen bytes per record, well inside the
+      // headroom between MAX_BATCH_BYTES and the API's limit.
+      batch.push(wire);
       batchBytes += bytes;
     },
 
@@ -255,9 +280,14 @@ export async function openTableSession(
       // Everything queued before these deletes has to reach ROOTKey first.
       await flush();
       const due = new Map<string, DeleteRecord>();
-      for (const { key, scn } of deletes) {
+      for (const { key, scn, sourceCommittedAt } of deletes) {
         if (store.getHash(id, key) === undefined) continue;
-        due.set(key, { operation: "delete", key, scn });
+        due.set(key, {
+          operation: "delete",
+          key,
+          scn,
+          ...(sendTime ? { sourceCommittedAt: commitTime(sourceCommittedAt) } : {}),
+        });
       }
       const records = [...due.values()];
       for (let i = 0; i < records.length; i += opts.batchSize) {
@@ -318,10 +348,22 @@ export async function fullScan(
   // The WAL position the scan's rows are delivered as of.
   const scn = await db.currentLsn();
   const pageRows = opts.pageRows ?? PAGE_ROWS;
+  // A row read here carries a commit time only if the server keeps one for it
+  // (track_commit_timestamp). Anything that goes wrong finding out just means
+  // no time: it never stops the scan.
+  const withTime =
+    opts.sendSourceCommittedAt === true && (await db.commitTimestampsAvailable().catch(() => false));
   let after: string[] | undefined;
   for (;;) {
-    const rows = await db.scanPage(plan, after, pageRows);
-    for (const row of rows) await session.offer(toRecord(plan, row, scn), generation);
+    const rows = await db.scanPage(plan, after, pageRows, withTime);
+    for (const row of rows) {
+      const record = toRecord(plan, row, scn);
+      const sourceCommittedAt = withTime ? rowCommitTime(plan, row) : undefined;
+      await session.offer(
+        sourceCommittedAt === undefined ? record : { ...record, sourceCommittedAt },
+        generation,
+      );
+    }
     if (rows.length < pageRows) break;
     after = pageCursor(plan, rows[rows.length - 1]);
   }

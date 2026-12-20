@@ -44,6 +44,10 @@ export interface Config {
   batchSize: number;
   maxRecordBytes: number;
   maxDeletePercent: number;
+  // Send `sourceCommittedAt` on each operation: the commit time of the change
+  // where the agent knows it, else the time it saw the change. Off by default:
+  // a ROOTKey API that does not know the field may refuse the batch.
+  sendSourceCommittedAt: boolean;
   stateDir: string;
 }
 
@@ -89,6 +93,13 @@ function intEnv(env: Env, name: string, fallback: number, min: number, max: numb
     throw new Error(`${name} must be an integer between ${min} and ${max}, got "${raw}"`);
   }
   return value;
+}
+
+function boolEnv(env: Env, name: string): boolean {
+  const raw = (env[name] ?? "").trim().toLowerCase();
+  if (raw === "" || raw === "false") return false;
+  if (raw === "true") return true;
+  throw new Error(`${name} must be "true" or "false", got "${env[name]}"`);
 }
 
 function checkIdentifier(value: unknown, what: string): string {
@@ -271,14 +282,16 @@ export function loadConfig(env: Env = process.env): Config {
     },
     databaseLabel: env.POSTGRES_DATABASE_LABEL?.trim() || undefined,
     tables: parseTables(requireEnv(env, "POSTGRES_TABLES"), readSecret(env, "ROOTKEY_API_KEY", false)),
-    // A scan cycle reads every table in full, so it is spaced out; a logical
-    // cycle only reads the WAL written since the previous one.
+    // A scan cycle reads every table in full, so it is spaced out more than a
+    // logical cycle, which only reads the WAL written since the previous one.
+    // Neither may be spaced further than five minutes: the interval is the
+    // delay of every change (README → "What the time means").
     pollIntervalSeconds: intEnv(
       env,
       "POLL_INTERVAL_SECONDS",
-      captureMode === "logical" ? 10 : 300,
+      captureMode === "logical" ? 10 : 60,
       5,
-      86_400,
+      300,
     ),
     // Logical mode only: the WAL already carries every change, deletes
     // included, so a periodic full comparison is opt-in. In scan mode every
@@ -288,6 +301,7 @@ export function loadConfig(env: Env = process.env): Config {
     batchSize: intEnv(env, "BATCH_SIZE", 100, 1, 100),
     maxRecordBytes: intEnv(env, "MAX_RECORD_BYTES", 1_048_576, 1024, 1_048_576),
     maxDeletePercent: intEnv(env, "MAX_DELETE_PERCENT", 20, 0, 100),
+    sendSourceCommittedAt: boolEnv(env, "SEND_SOURCE_COMMITTED_AT"),
     stateDir: (env.STATE_DIR ?? "/var/lib/rootkey-postgres").trim(),
   };
 }

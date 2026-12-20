@@ -88,6 +88,16 @@ describe("parseTables", () => {
 });
 
 describe("loadConfig", () => {
+  it("sends the source commit time only when asked to", () => {
+    expect(loadConfig(BASE).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "false" }).sendSourceCommittedAt).toBe(false);
+    expect(loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: " TRUE " }).sendSourceCommittedAt).toBe(true);
+    expect(() => loadConfig({ ...BASE, SEND_SOURCE_COMMITTED_AT: "yes" })).toThrow(
+      'SEND_SOURCE_COMMITTED_AT must be "true" or "false"',
+    );
+  });
+
   it("applies defaults", () => {
     const cfg = loadConfig(BASE);
     expect(cfg).toMatchObject({
@@ -99,6 +109,7 @@ describe("loadConfig", () => {
       fullScanIntervalMinutes: 1440,
       batchSize: 100,
       maxRecordBytes: 1_048_576,
+      sendSourceCommittedAt: false,
       stateDir: "/var/lib/rootkey-oracle",
       tables: [{ schema: "HR", table: "EMPLOYEES", apiKey: "rk_conn_test" }],
     });
@@ -209,6 +220,9 @@ describe("loadConfig", () => {
     [{ ROOTKEY_API_URL: "http://api.rootkey.ai" }, "must use https://"],
     [{ ROOTKEY_RECORDS_PATH: "records" }, "must start with /"],
     [{ POLL_INTERVAL_SECONDS: "1" }, "POLL_INTERVAL_SECONDS must be an integer between 5"],
+    // Every change waits for the next cycle: no interval of more than five minutes.
+    [{ POLL_INTERVAL_SECONDS: "301" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
+    [{ POLL_INTERVAL_SECONDS: "86400" }, "POLL_INTERVAL_SECONDS must be an integer between 5 and 300"],
     [{ BATCH_SIZE: "ten" }, "BATCH_SIZE must be an integer"],
     [{ MAX_RECORD_BYTES: "2000000" }, "MAX_RECORD_BYTES must be an integer"],
   ])("rejects %j", (override, message) => {

@@ -9,6 +9,7 @@ import {
   EVENT_SCHEMA_CHANGED,
   EVENT_TRUNCATE,
   LogicalOptions,
+  pgTimestampToIso,
   ReplicationInfo,
   runLogical,
   TOAST,
@@ -26,6 +27,24 @@ describe("decodeMessage", () => {
   it("decodes begin and commit", () => {
     expect(decodeMessage(wal.begin(4_000_000_000))).toEqual({ type: "begin", xid: 4_000_000_000 });
     expect(decodeMessage(wal.commit("16/B374D848"))).toEqual({ type: "commit", endLsn: "16/B374D848" });
+  });
+
+  it("reads the commit time of a transaction from its begin message", () => {
+    const at = new Date("2026-03-05T10:20:30.123Z");
+    expect(decodeMessage(wal.begin(7, at))).toEqual({ type: "begin", xid: 7, committedAt: "2026-03-05T10:20:30.123Z" });
+    // A zero timestamp is how an absent one is written: no time, not 2000-01-01.
+    expect(decodeMessage(wal.begin(7))).toMatchObject({ committedAt: undefined });
+  });
+
+  it("converts a pgoutput timestamp (microseconds since 2000-01-01 UTC)", () => {
+    expect(pgTimestampToIso(1n)).toBe("2000-01-01T00:00:00.000Z");
+    // 2026-03-05 10:20:30.123456 UTC, as microseconds after 2000-01-01 (computed independently).
+    expect(pgTimestampToIso(826_021_230_123_456n)).toBe("2026-03-05T10:20:30.123Z");
+    expect(pgTimestampToIso(0n)).toBeUndefined();
+    // Negative (before 2000) is stored in two's complement: not a commit time.
+    expect(pgTimestampToIso(2n ** 64n - 5n)).toBeUndefined();
+    // Beyond the range of a Date.
+    expect(pgTimestampToIso(2n ** 62n)).toBeUndefined();
   });
 
   it("decodes a relation, naming pg_catalog when the namespace is empty", () => {
@@ -526,6 +545,252 @@ describe("runLogical", () => {
     };
     await run();
     expect(calls).toBe(1);
+  });
+
+  describe("source commit time", () => {
+    const T1 = new Date("2026-03-05T10:20:30.123Z");
+    const T2 = new Date("2026-03-05T10:20:45.500Z");
+    const T3 = new Date("2026-03-05T10:21:00.000Z");
+    const on = { sendSourceCommittedAt: true };
+    const times = () => Object.fromEntries(api.sent().map((r) => [`${r.operation} ${r.key}`, r.sourceCommittedAt]));
+    // What an operation with no known commit time carries: when the agent saw it.
+    const observed = () => new Date(now).toISOString();
+    // The version a row has in the table: the transaction that wrote it and,
+    // where the server records them, the time that transaction committed.
+    const wrote = (table: FakeTable, key: string[], xid: number, at?: Date): void => {
+      table.xmins.set(JSON.stringify(key), xid);
+      if (at) table.commitTimes.set(JSON.stringify(key), at.toISOString());
+    };
+
+    describe("Happy Path", () => {
+      it("sends the commit time of the transaction that changed each key", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]).remove(["2"]);
+        items.put(["1", "2", "y"]);
+        wrote(orders, ["3"], 501);
+        wrote(items, ["1", "2"], 502);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        slot.commitAt(T2, 502, "0/300", R_ORDERS, wal.delete(1, ["2", null]), R_ITEMS, wal.insert(2, ["1", "2", "y"]));
+        await run(on);
+        expect(times()).toEqual({
+          "upsert 3": T1.toISOString(),
+          "delete 2": T2.toISOString(),
+          "upsert [1,2]": T2.toISOString(),
+        });
+      });
+
+      it("uses the last transaction of the window that changed a key", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["1", "latest"]);
+        wrote(orders, ["1"], 502);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "first"]));
+        slot.commitAt(T3, 502, "0/300", R_ORDERS, wal.update(1, ["1", "latest"]));
+        slot.commitAt(T2, 503, "0/400", R_ITEMS, wal.insert(2, ["1", "1", "x"]));
+        await run(on);
+        expect(times()["upsert 1"]).toBe(T3.toISOString());
+      });
+
+      it("gives a key that changed identity both the old key's delete and the new key's upsert the same time", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.remove(["1"]).put(["10", "a"]);
+        wrote(orders, ["10"], 501);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["10", "a"], ["1", null]));
+        await run(on);
+        expect(times()).toEqual({ "delete 1": T1.toISOString(), "upsert 10": T1.toISOString() });
+      });
+
+      it("sends the server's own commit time of the row when it keeps one", async () => {
+        // Exact whatever the WAL window says: the time belongs to the version read.
+        await run(on);
+        api.calls = [];
+        orders.put(["1", "now"]);
+        wrote(orders, ["1"], 777, T3);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "now"]));
+        await run(on);
+        expect(times()["upsert 1"]).toBe(T3.toISOString());
+        expect(db.reads.at(-1)?.version).toEqual({ commitTime: true });
+      });
+
+      it("leaves the time out of the hash", async () => {
+        await run();
+        const plain = api.sent().map((r) => (r.operation === "upsert" ? r.hash : undefined));
+        orders.put(["1", "a"]);
+        wrote(orders, ["1"], 501);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "a"]));
+        api.calls = [];
+        await run(on);
+        // Same row, same hash: ROOTKey already holds it, so nothing is sent.
+        expect(api.calls).toEqual([]);
+        expect(plain.filter(Boolean).length).toBeGreaterThan(0);
+      });
+    });
+
+    describe("Error Scenarios", () => {
+      it("sends no time while the setting is off, and does not read the row's version", async () => {
+        await run();
+        api.calls = [];
+        orders.put(["3", "c"]).remove(["2"]);
+        wrote(orders, ["3"], 501, T1);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]), wal.delete(1, ["2", null]));
+        await run();
+        expect(sent()).toEqual([
+          ["upsert", "3"],
+          ["delete", "2"],
+        ]);
+        expect(api.sent().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+        expect(db.reads.every((r) => r.version === undefined)).toBe(true);
+      });
+
+      it("sends the time it saw the change when the transaction carries no time", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]).remove(["2"]);
+        wrote(orders, ["3"], 501);
+        slot.commit(501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]), wal.delete(1, ["2", null]));
+        await run(on);
+        expect(sent()).toEqual([
+          ["upsert", "3"],
+          ["delete", "2"],
+        ]);
+        expect(times()).toEqual({ "upsert 3": observed(), "delete 2": observed() });
+      });
+
+      it("still delivers, with the time of the WAL, when the check for commit timestamps fails", async () => {
+        db.commitTimestampsAvailable = async () => {
+          throw new Error("connection reset");
+        };
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]);
+        wrote(orders, ["3"], 501, T3);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        await run(on);
+        expect(times()).toEqual({ "upsert 3": T1.toISOString() });
+        expect(db.reads.at(-1)?.version).toEqual({ commitTime: false });
+      });
+    });
+
+    describe("Edge Cases", () => {
+      it("does not carry a time over from one transaction to the next", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"], ["1", "A"]);
+        wrote(orders, ["3"], 501);
+        wrote(orders, ["1"], 502);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        // The second transaction has no time of its own.
+        slot.commit(502, "0/300", R_ORDERS, wal.update(1, ["1", "A"]));
+        await run(on);
+        expect(times()).toEqual({ "upsert 3": T1.toISOString(), "upsert 1": observed() });
+      });
+
+      it("takes the time of the key's latest change even when that one has none", async () => {
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["1", "A"]);
+        wrote(orders, ["1"], 502);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "x"]));
+        slot.commit(502, "0/300", R_ORDERS, wal.update(1, ["1", "A"]));
+        await run(on);
+        // The older time would describe a version the row no longer has.
+        expect(times()["upsert 1"]).toBe(observed());
+      });
+
+      it("sends the time of a delete whose transaction is known, whatever else is in the window", async () => {
+        await run(on);
+        api.calls = [];
+        orders.remove(["1"]);
+        slot.commitAt(T2, 501, "0/200", R_ORDERS, wal.delete(1, ["1", null]));
+        await run(on);
+        expect(api.sent()).toEqual([
+          expect.objectContaining({ operation: "delete", key: "1", sourceCommittedAt: T2.toISOString() }),
+        ]);
+      });
+
+      it("sends the time it saw a row written again after the window, when the server keeps no commit times", async () => {
+        // The WAL window ends before the row is read. A commit in between is
+        // in the row but not in the window, so the window's time does not
+        // describe the row: the time it was seen is sent instead (an upper
+        // bound, never one earlier than the row). The next cycle sees that
+        // commit, reads the same row, finds the same hash and sends nothing.
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "x"]));
+        orders.put(["1", "changed again after the window"]);
+        wrote(orders, ["1"], 999);
+        await run(on);
+        expect(api.sent()).toEqual([
+          expect.objectContaining({ key: "1", data: { id: 1, v: "changed again after the window" } }),
+        ]);
+        expect(times()["upsert 1"]).toBe(observed());
+
+        api.calls = [];
+        slot.commitAt(T3, 999, "0/300", R_ORDERS, wal.update(1, ["1", "changed again after the window"]));
+        await run(on);
+        expect(api.sent()).toEqual([]);
+      });
+
+      it("sends the exact time of a row written again after the window when the server keeps commit times", async () => {
+        await run(on);
+        api.calls = [];
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.update(1, ["1", "x"]));
+        orders.put(["1", "changed again after the window"]);
+        wrote(orders, ["1"], 999, T3);
+        await run(on);
+        expect(times()["upsert 1"]).toBe(T3.toISOString());
+      });
+
+      it("sends the time it saw a row written by a subtransaction when the server keeps no commit times", async () => {
+        // The WAL names the top-level transaction; the row carries the id of
+        // the savepoint that wrote it, so the two cannot be matched.
+        db.commitTimestamps = false;
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]);
+        wrote(orders, ["3"], 502);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        await run(on);
+        expect(times()).toEqual({ "upsert 3": observed() });
+      });
+
+      it("sends the time of a subtransaction's row when the server keeps commit times", async () => {
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]);
+        wrote(orders, ["3"], 502, T1);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        await run(on);
+        expect(times()).toEqual({ "upsert 3": T1.toISOString() });
+      });
+
+      it("falls back to the WAL's time for a row written before commit times were kept", async () => {
+        // The server keeps them now, but this transaction predates that: NULL.
+        await run(on);
+        api.calls = [];
+        orders.put(["3", "c"]);
+        wrote(orders, ["3"], 501);
+        slot.commitAt(T1, 501, "0/200", R_ORDERS, wal.insert(1, ["3", "c"]));
+        await run(on);
+        expect(times()).toEqual({ "upsert 3": T1.toISOString() });
+      });
+
+      it("sends the commit time of a row of the first scan when the server keeps one", async () => {
+        orders.commitTimes.set(JSON.stringify(["1"]), "2026-01-01T00:00:00.000Z");
+        await run(on);
+        const first = api.sent().find((r) => r.operation === "upsert" && r.key === "1");
+        expect(first?.sourceCommittedAt).toBe("2026-01-01T00:00:00.000Z");
+      });
+    });
   });
 
   it("uses console by default", async () => {

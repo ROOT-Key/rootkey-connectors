@@ -3,9 +3,19 @@ import * as os from "os";
 import * as path from "path";
 import type { Config } from "./config";
 import { FatalError } from "./errors";
-import { Deps, EVENT_CYCLE_FAILED, EVENT_FATAL, EVENT_TABLE_FAILED, runCycle, runForever } from "./index";
+import {
+  Deps,
+  EVENT_CYCLE_FAILED,
+  EVENT_FATAL,
+  EVENT_LAG,
+  EVENT_TABLE_FAILED,
+  lagSeconds,
+  MAX_LAG_SECONDS,
+  runCycle,
+  runForever,
+} from "./index";
 import { StateStore } from "./state";
-import { column, FakeApi, FakeDb, fakeDb, FakeSlot, fakeSlot, FakeTable, quietLog } from "./testkit";
+import { column, FakeApi, FakeDb, fakeDb, FakeSlot, fakeSlot, FakeTable, quietLog, wal } from "./testkit";
 
 const CONNECTION = { host: "h", port: 5432, database: "appdb", user: "u", password: "p" };
 
@@ -25,6 +35,7 @@ function config(extra: Partial<Config> = {}): Config {
     batchSize: 100,
     maxRecordBytes: 1_048_576,
     maxDeletePercent: 20,
+    sendSourceCommittedAt: false,
     stateDir: "/unused",
     ...extra,
   };
@@ -64,6 +75,45 @@ beforeEach(() => {
 afterEach(() => {
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("runCycle: source commit time", () => {
+  const AT = "2026-03-05T10:20:30.123Z";
+
+  it("sends the time end to end in scan mode when the setting is on, and not when it is off", async () => {
+    db.tables["shop.a"].commitTimes.set(JSON.stringify(["1"]), AT);
+    await runCycle(config(), deps());
+    expect(api.sent().every((r) => !("sourceCommittedAt" in r))).toBe(true);
+
+    // A fresh state directory: the same rows are delivered again, now with the time.
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "rk-index-"));
+    store = new StateStore(dir);
+    api.calls = [];
+    expect(await runCycle(config({ sendSourceCommittedAt: true }), deps())).toBe(true);
+    expect(api.calls[0].records[0]).toMatchObject({ operation: "upsert", key: "1", sourceCommittedAt: AT });
+    // The other table's rows have no time on the server: the time the agent
+    // saw them, so that no operation goes without one.
+    expect(api.calls[1].records.every((r) => typeof r.sourceCommittedAt === "string")).toBe(true);
+  });
+
+  it("sends the time end to end in logical mode", async () => {
+    const cfg = config({ captureMode: "logical", sendSourceCommittedAt: true });
+    await runCycle(cfg, deps());
+    api.calls = [];
+    db.tables["shop.a"].put(["2", "new"]);
+    db.tables["shop.a"].xmins.set(JSON.stringify(["2"]), 501);
+    slot.commitAt(
+      new Date(AT),
+      501,
+      "0/200",
+      wal.relation(1, "shop", "a", ["id", "v"]),
+      wal.insert(1, ["2", "new"]),
+    );
+    expect(await runCycle(cfg, deps())).toBe(true);
+    expect(api.sent()).toEqual([expect.objectContaining({ operation: "upsert", key: "2", sourceCommittedAt: AT })]);
+  });
 });
 
 describe("runCycle (scan mode)", () => {
@@ -167,6 +217,36 @@ describe("runCycle (logical mode)", () => {
   it("needs a replication connection", async () => {
     expect(await runCycle(logical(), deps({ openSlot: undefined }))).toBe(false);
     expect(out.lines).toEqual([`${EVENT_CYCLE_FAILED}: reason="no replication connection configured"`]);
+  });
+});
+
+describe("lag budget", () => {
+  it("adds the pause to the time a cycle took", () => {
+    expect(lagSeconds(55_000, 60)).toBe(115);
+    expect(lagSeconds(0, 300)).toBe(300);
+  });
+
+  it("warns when a cycle is so long that a change can wait more than the budget, and stays quiet otherwise", async () => {
+    for (const [cycleMs, warns] of [
+      [10_000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000 + 1000, true],
+    ] as const) {
+      const stop = new AbortController();
+      let clock = 0;
+      const warn = jest.fn();
+      const d = deps({
+        log: { log: jest.fn(), warn, error: jest.fn() },
+        now: () => clock,
+        openSource: async () => {
+          clock += cycleMs;
+          setTimeout(() => stop.abort(), 1);
+          return db;
+        },
+      });
+      await runForever(config({ pollIntervalSeconds: 60 }), d, stop.signal);
+      expect(warn.mock.calls.some(([m]) => String(m).startsWith(EVENT_LAG))).toBe(warns);
+    }
   });
 });
 

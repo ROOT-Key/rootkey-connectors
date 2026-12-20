@@ -26,6 +26,15 @@ async function main(): Promise<void> {
       `poll=${cfg.pollIntervalSeconds}s ` +
       `full_scan=${cfg.fullScanIntervalMinutes}min api=${cfg.rootkeyApiUrl}${cfg.rootkeyRecordsPath}`,
   );
+  if (cfg.sendSourceCommittedAt) {
+    // rowscn mode has no commit time: the time sent is when the agent saw the
+    // change. Say so rather than let the setting look more exact than it is.
+    console.log(
+      cfg.captureMode === "logminer"
+        ? "source_committed_at=on (COMMIT_TIMESTAMP of the mined change)"
+        : "source_committed_at=on in CAPTURE_MODE=rowscn: the agent has no commit time, so the time sent is when it saw the change",
+    );
+  }
 
   try {
     await runForever(

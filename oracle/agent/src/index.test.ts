@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { loadConfig, Config } from "./config";
 import { FatalError } from "./errors";
-import { Deps, runCycle, runForever } from "./index";
+import { Deps, EVENT_LAG, lagSeconds, MAX_LAG_SECONDS, runCycle, runForever } from "./index";
 import type { LogMinerDb } from "./mining";
 import type { SourceDb } from "./oracle";
 import type { Cell, TableMeta } from "./schema";
@@ -23,6 +23,11 @@ function fakeDb(overrides: Partial<SourceDb> = {}): SourceDb & { close: jest.Moc
     describeTable: async () => META,
     async *scan(): AsyncIterable<Cell[]> {
       yield ["100", "1", "Ana"];
+    },
+    consistent: async (fn: () => Promise<unknown>) => fn(),
+    countRows: async () => 1,
+    async *scanKeys(): AsyncIterable<Cell[]> {
+      yield ["1"];
     },
     fetchByRowIds: async () => [],
     fetchByKeys: async () => [],
@@ -193,6 +198,52 @@ describe("runCycle in logminer mode", () => {
     expect(miner.close).toHaveBeenCalledTimes(1);
   });
 
+  // Three cycles: the snapshot, the one that notes the window's end, and the
+  // one that mines it and finds a change to row 1 committed at SCN 1005.
+  async function mineOneChange(sendSourceCommittedAt: boolean) {
+    const sqls: string[] = [];
+    const db = fakeDb({
+      fetchByRowIds: async (_plan, ids, withRowId) =>
+        ids.map((id) => (withRowId ? ["1005", "1", "Ana Maria", id] : ["1005", "1", "Ana Maria"])) as Cell[][],
+    });
+    let scn = 1000;
+    const miner = fakeMiner({
+      currentScn: async () => String(scn),
+      logFiles: async () => ({
+        online: [{ name: "/redo/1.log", thread: 1, sequence: 1, firstChange: "0", nextChange: "18446744073709551615" }],
+        archived: [],
+      }),
+      async *mine(_files, _from, _to, sql) {
+        sqls.push(sql);
+        const row = ["1005", 3, 0, "AAAB", "HR", "EMPLOYEES", null, null, null];
+        yield (sql.includes("COMMIT_TIMESTAMP") ? [...row, "2026-03-05T10:20:30Z"] : row) as never;
+      },
+    });
+    const config: Config = { ...cfg, tables: [cfg.tables[0]], captureMode: "logminer", sendSourceCommittedAt };
+    for (let i = 0; i < 3; i++) {
+      if (i === 2) post.mockClear();
+      expect(await runCycle(config, { ...deps(db), openMiner: async () => miner })).toBe(true);
+      scn += 10;
+    }
+    return { sqls, records: post.mock.calls.flatMap(([, , records]) => records) };
+  }
+
+  it("sends the commit time end to end in logminer mode when the setting is on", async () => {
+    const { sqls, records } = await mineOneChange(true);
+    expect(sqls).toHaveLength(1);
+    expect(sqls[0]).toContain("COMMIT_TIMESTAMP");
+    expect(records).toEqual([
+      expect.objectContaining({ operation: "upsert", key: "1", sourceCommittedAt: "2026-03-05T10:20:30.000Z" }),
+    ]);
+  });
+
+  it("sends nothing new end to end in logminer mode when the setting is off", async () => {
+    const { sqls, records } = await mineOneChange(false);
+    expect(sqls[0]).not.toContain("COMMIT_TIMESTAMP");
+    expect(records).toHaveLength(1);
+    expect(records[0]).not.toHaveProperty("sourceCommittedAt");
+  });
+
   it("fails the whole cycle, for every table, when the database is not prepared", async () => {
     const db = fakeDb();
     const miner = fakeMiner({
@@ -220,6 +271,36 @@ describe("runCycle in logminer mode", () => {
       'rootkey.oracle.cycle_failed: reason="no LogMiner connection configured"',
     );
     expect(db.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("lag budget", () => {
+  it("adds the pause to the time a cycle took", () => {
+    expect(lagSeconds(55_000, 60)).toBe(115);
+    expect(lagSeconds(0, 300)).toBe(300);
+  });
+
+  it("warns when a cycle is so long that a change can wait more than the budget, and stays quiet otherwise", async () => {
+    for (const [cycleMs, warns] of [
+      [10_000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000, false],
+      [(MAX_LAG_SECONDS - 60) * 1000 + 1000, true],
+    ] as const) {
+      const stop = new AbortController();
+      let clock = 0;
+      const warn = jest.fn();
+      const openSource = async () => {
+        clock += cycleMs;
+        setTimeout(() => stop.abort(), 1);
+        return fakeDb();
+      };
+      await runForever(
+        { ...cfg, pollIntervalSeconds: 60 },
+        { ...deps(fakeDb()), openSource, now: () => clock, log: { log: jest.fn(), warn, error: jest.fn() } },
+        stop.signal,
+      );
+      expect(warn.mock.calls.some(([m]) => String(m).startsWith(EVENT_LAG))).toBe(warns);
+    }
   });
 });
 

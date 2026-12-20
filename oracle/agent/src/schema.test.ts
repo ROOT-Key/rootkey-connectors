@@ -7,6 +7,7 @@ import {
   keySql,
   oversizedValue,
   parseLobLocatorKey,
+  normalizeCommitTime,
   rowIdSql,
   toRecord,
   TableMeta,
@@ -245,6 +246,58 @@ describe("reading rows by ROWID", () => {
       `SELECT TO_CHAR(t.ORA_ROWSCN), t."ID" FROM "HR"."EMPLOYEES" t ` +
         `WHERE t.ROWID IN (CHARTOROWID(:r0), CHARTOROWID(:r1))`,
     );
+  });
+});
+
+describe("source commit time", () => {
+  it("can read the ROWID of every row back, as the last column", () => {
+    const plan = buildScanPlan(T, meta([["ID", "VARCHAR2"]]));
+    expect(rowIdSql(plan, 1, true)).toBe(
+      `SELECT TO_CHAR(t.ORA_ROWSCN), t."ID", ROWIDTOCHAR(t.ROWID) FROM "HR"."EMPLOYEES" t ` +
+        `WHERE t.ROWID IN (CHARTOROWID(:r0))`,
+    );
+    // Without the flag, exactly the statement it always was.
+    expect(rowIdSql(plan, 1, false)).toBe(rowIdSql(plan, 1));
+    expect(plan.sql).not.toContain("ROWID");
+  });
+
+  it("normalizes a commit time to ISO 8601 UTC with milliseconds, or drops it", () => {
+    expect(normalizeCommitTime("2026-03-05T10:20:30Z")).toBe("2026-03-05T10:20:30.000Z");
+    expect(normalizeCommitTime("2026-03-05T11:20:30+01:00")).toBe("2026-03-05T10:20:30.000Z");
+    expect(normalizeCommitTime("")).toBeUndefined();
+    expect(normalizeCommitTime(null)).toBeUndefined();
+    expect(normalizeCommitTime(undefined)).toBeUndefined();
+    expect(normalizeCommitTime("0001-01-01T00:00:00Z")).toBeUndefined();
+    expect(normalizeCommitTime("soon")).toBeUndefined();
+  });
+
+  it("is no part of what toRecord builds or hashes", () => {
+    const plan = buildScanPlan(T, meta([["ID", "VARCHAR2"]]));
+    const record = toRecord(plan, ["100", "a"]);
+    expect(Object.keys(record)).toEqual(["operation", "key", "hash", "scn", "data"]);
+  });
+});
+
+describe("keys and count of a table", () => {
+  it("reads only the key columns, rendered as the full read renders them, and counts the rows", () => {
+    const plan = buildScanPlan(
+      { ...T, keyColumns: ["B", "A"] },
+      meta([
+        ["A", "VARCHAR2"],
+        ["B", "NUMBER"],
+        ["X", "CLOB"],
+      ]),
+    );
+    const from = 'FROM "HR"."EMPLOYEES" t';
+    expect(plan.countSql).toBe(`SELECT COUNT(*) ${from}`);
+    // The same expressions the full read uses for these columns, in key order.
+    const number = `TO_CHAR(t."B", 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`;
+    expect(plan.selectSql).toContain(number);
+    expect(plan.keysSql).toBe(`SELECT ${number}, t."A" ${from}`);
+    expect(plan.keysSql).not.toContain("ORA_ROWSCN");
+    expect(plan.keysSql).not.toContain('"X"');
+    // And a row of it becomes the key the full read produces.
+    expect(keyFromText(plan, ["1", "A-1"])).toBe(toRecord(plan, ["9", "A-1", "1", "x"]).key);
   });
 });
 
