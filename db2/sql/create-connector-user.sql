@@ -26,10 +26,16 @@
 -- Db2 upper-cases an authorization ID that is not quoted, so this user is
 -- ROOTKEY_CONNECTOR inside Db2 and DB2_USER=rootkey_connector connects as it.
 --
--- What the user can do after this script:
---   * connect to this one database;
---   * read the tables granted below — nothing else.
--- It owns no objects, cannot write, and cannot create anything.
+-- What this script grants: CONNECT on the database and SELECT on the tables
+-- below, nothing else. It owns no objects and holds no write privilege on your
+-- tables.
+--
+-- What it does NOT take away: on a default Db2 LUW database PUBLIC already
+-- holds CONNECT and, per IBM's documented defaults, also CREATETAB, BINDADD and
+-- IMPLICIT_SCHEMA, so this user may still be able to create tables in its own
+-- implicit schema. The agent never does. To remove that, create the database
+-- RESTRICTIVE, or revoke those from PUBLIC yourself (not verified in this
+-- repository; check what PUBLIC holds on your database).
 --
 -- The agent reads the table definitions (columns, types, primary key) from the
 -- SYSCAT catalog views. Db2 lets every user read those unless the database was

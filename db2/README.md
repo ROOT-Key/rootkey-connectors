@@ -481,6 +481,8 @@ These are the **read side only**, with an API that accepts everything instantly;
 - **A password or name with characters outside printable ASCII**, tested only with ASCII.
 - **The real ROOTKey API and a real network.** Every run used a stand-in endpoint on the same host that enforces the documented contract.
 - **Docker hosts other than Linux with the default bridge network**, and the arm64 architecture.
+- **The IBM CLI driver in the image is not pinned or checksummed.** `npm ci` downloads it from IBM at build time; unless you pass `--build-arg CLIDRIVER_VERSION=v12.1.x` (not tested here) the build takes whatever IBM serves that day, so two builds can differ. Build once, tag the image, and keep it.
+- **What PUBLIC holds on your database.** On a default Db2 LUW database PUBLIC may let the connector user create tables in its own schema (see the header of `sql/create-connector-user.sql`); not checked here.
 
 ## Development
 

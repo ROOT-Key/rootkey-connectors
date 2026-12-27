@@ -11,6 +11,11 @@
 
 # ── Build: compile TypeScript ──────────────────────────────────────────────────
 FROM node:22-bookworm-slim AS build
+# Pin IBM's CLI driver (e.g. --build-arg CLIDRIVER_VERSION=v12.1.0). Empty = whatever
+# IBM serves when the image is built, so two builds a week apart can differ. The
+# download has no checksum either way (see README, "What was verified"). Not tested here.
+ARG CLIDRIVER_VERSION=""
+ENV CLIDRIVER_DOWNLOAD_VERSION=${CLIDRIVER_VERSION}
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
