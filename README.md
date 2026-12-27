@@ -39,6 +39,7 @@ The **full file is uploaded** — this is intentional. ROOTKey's cyber resilienc
 | SharePoint | Microsoft Graph | No | — |
 | OneDrive | Microsoft Graph | No | — |
 | PostgreSQL | Docker agent (TypeScript / Node.js 22) — preview | Yes | [postgres/](postgres/) |
+| IBM Db2 | Docker agent (TypeScript / Node.js 22) — preview | Yes | [db2/](db2/) |
 
 ## Documentation
 
