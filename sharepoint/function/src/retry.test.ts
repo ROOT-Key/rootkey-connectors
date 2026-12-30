@@ -1,4 +1,4 @@
-import { retryWithBackoff, PermanentError } from "./retry";
+import { retryWithBackoff, PermanentError, TransientError } from "./retry";
 
 describe("retryWithBackoff", () => {
   it("returns the result on the first successful attempt", async () => {
@@ -68,5 +68,23 @@ describe("retryWithBackoff", () => {
     for (const d of delays) {
       expect(d).toBeLessThanOrEqual(1500 + 1500 * 0.25);
     }
+  });
+});
+
+describe("retryWithBackoff with the wait the server asked for", () => {
+  it.each([
+    ["waits as long as asked when that is longer than the backoff", 5, 30_000, 5000],
+    ["never waits longer than the ceiling", 600, 30_000, 30_000],
+  ])("%s", async (_name, asked, maxDelayMs, expected) => {
+    const delays: number[] = [];
+    jest.useFakeTimers();
+    const fn = jest.fn().mockRejectedValueOnce(new TransientError("busy", asked)).mockResolvedValue("ok");
+
+    const result = retryWithBackoff(fn, { initialDelayMs: 1, maxDelayMs, onRetry: (_e, _a, delay) => delays.push(delay) });
+    await jest.advanceTimersByTimeAsync(maxDelayMs);
+
+    await expect(result).resolves.toBe("ok");
+    expect(delays).toEqual([expected]);
+    jest.useRealTimers();
   });
 });

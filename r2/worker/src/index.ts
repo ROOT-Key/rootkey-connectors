@@ -1,5 +1,5 @@
 import type { MessageBatch, Message } from "@cloudflare/workers-types";
-import { PermanentError } from "./errors";
+import { PermanentError, TransientError } from "./errors";
 import { Env, loadConfig, ResolvedConfig } from "./config";
 import { uploadFileToRootkey } from "./rootkey";
 
@@ -9,6 +9,9 @@ const ANCHOR_ACTIONS = new Set(["PutObject", "CompleteMultipartUpload", "CopyObj
 
 // Stable log markers so operators can KQL / Logpush these in Workers Analytics.
 // See README → "Observability" for example queries.
+// The wait before a message is delivered again: doubles with each attempt, up to the ceiling.
+const RETRY_BASE_SECONDS = 30;
+const RETRY_MAX_SECONDS = 900;
 const EVENT_DLQ_TERMINAL = "rootkey.event.dlq_terminal_failure";
 
 export interface R2EventObject {
@@ -46,6 +49,12 @@ export default {
     }
   },
 };
+
+function retryDelaySeconds(attempts: number, err: unknown): number {
+  const backoff = RETRY_BASE_SECONDS * 2 ** Math.max(0, attempts - 1);
+  const asked = err instanceof TransientError ? (err.retryAfterSeconds ?? 0) : 0;
+  return Math.min(Math.max(backoff, asked), RETRY_MAX_SECONDS);
+}
 
 export async function handleMessage(
   message: Message<R2EventMessage>,
@@ -85,8 +94,9 @@ export async function handleMessage(
       `Transient failure for bucket=${event.bucket} key="${event.object.key}" (attempt ${message.attempts}): ${reason}`,
     );
     // Let the Queue retry. After max_retries (set in Terraform) the message
-    // goes to the configured dead-letter queue automatically.
-    message.retry();
+    // goes to the configured dead-letter queue automatically. The wait doubles with
+    // each attempt, so a short outage does not use up the whole budget at once.
+    message.retry({ delaySeconds: retryDelaySeconds(message.attempts, err) });
   }
 }
 
@@ -118,7 +128,7 @@ async function processObject(
     );
   }
 
-  const { status, responseBody } = await uploadFileToRootkey(
+  const { status, responseBody, retryAfterSeconds } = await uploadFileToRootkey(
     { apiUrl: cfg.rootkeyApiUrl, apiKey: cfg.rootkeyApiKey },
     { bucket: event.bucket, key: event.object.key, eTag: object.etag ?? event.object.eTag },
     object.body,
@@ -130,8 +140,9 @@ async function processObject(
     return;
   }
   if (status === 429 || status >= 500) {
-    throw new Error(
+    throw new TransientError(
       `Transient upload failure ${status} for r2://${event.bucket}/${event.object.key}: ${responseBody}`,
+      retryAfterSeconds,
     );
   }
   throw new PermanentError(

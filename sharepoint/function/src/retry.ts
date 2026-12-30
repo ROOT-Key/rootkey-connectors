@@ -13,6 +13,14 @@ export class PermanentError extends Error {
   }
 }
 
+/** A failure worth trying again, with the wait the server asked for when it named one. */
+export class TransientError extends Error {
+  constructor(message: string, readonly retryAfterSeconds?: number) {
+    super(message);
+    this.name = "TransientError";
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -42,7 +50,9 @@ export async function retryWithBackoff<T>(
       if (attempt >= maxAttempts || !isRetriable(err)) throw err;
       const baseDelay = Math.min(initialDelay * Math.pow(2, attempt - 1), maxDelay);
       const jitter = baseDelay * 0.25 * (Math.random() * 2 - 1);
-      const nextDelay = Math.max(0, Math.round(baseDelay + jitter));
+      // Never sooner than the server asked, and never longer than the ceiling: the run has a time limit.
+      const asked = err instanceof TransientError ? (err.retryAfterSeconds ?? 0) * 1000 : 0;
+      const nextDelay = Math.min(Math.max(0, Math.round(baseDelay + jitter), asked), maxDelay);
       if (opts.onRetry) opts.onRetry(err, attempt, nextDelay);
       await sleep(nextDelay);
     }

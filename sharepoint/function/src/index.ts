@@ -40,7 +40,7 @@ import {
   LeaseHandle,
   StoredSubscription,
 } from "./state";
-import { retryWithBackoff, PermanentError } from "./retry";
+import { retryWithBackoff, PermanentError, TransientError } from "./retry";
 
 // Cap on delta-query pages per invocation. Graph defaults to ~200 items per page,
 // so 50 pages = ~10 000 items per drive, which is well within the Consumption-plan
@@ -344,7 +344,7 @@ async function processFile(
       // `existing` is captured from the outer scope (single fetch above); on
       // retry the registry state hasn't changed so re-fetching would waste a
       // GET per attempt.
-      const { status, responseBody } = existing
+      const { status, responseBody, retryAfterSeconds } = existing
         ? await uploadVersionToRootkey(
             uploadConfig,
             existing.fileId,
@@ -374,8 +374,9 @@ async function processFile(
         return;
       }
       if (status === 429 || status >= 500) {
-        throw new Error(
+        throw new TransientError(
           `Transient upload failure ${status} for item ${item.id}: ${responseBody}`,
+          retryAfterSeconds,
         );
       }
       throw new PermanentError(

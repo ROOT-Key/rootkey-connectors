@@ -457,3 +457,21 @@ describe("queue handler", () => {
     );
   });
 });
+
+describe("handleMessage — wait before the next delivery", () => {
+  it.each([
+    ["the first attempt", 1, undefined, 30],
+    ["a later attempt", 4, undefined, 240],
+    ["a longer wait asked by the server", 1, "120", 120],
+    ["never more than the ceiling", 20, "9999", 900],
+  ])("on %s", async (_name, attempts, retryAfter, delaySeconds) => {
+    const env = baseEnv(mockBucket({ "f.txt": { body: streamFromString("x"), size: 1, etag: "e" } }));
+    const cfg = { rootkeyApiUrl: env.ROOTKEY_API_URL, rootkeyApiKey: env.ROOTKEY_API_KEY, maxFileSizeBytes: 1_048_576 };
+    installFetchMock([new Response("busy", { status: 503, headers: retryAfter ? { "Retry-After": retryAfter } : {} })]);
+    const msg = mockMessage({ action: "PutObject", bucket: "b", object: { key: "f.txt", size: 1 } }, attempts);
+
+    await handleMessage(msg as any, cfg, env);
+
+    expect(msg.retry).toHaveBeenCalledWith({ delaySeconds });
+  });
+});
