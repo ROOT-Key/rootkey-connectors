@@ -18,6 +18,8 @@ export interface SourceMetadata {
 
 export interface UploadResult {
   status: number;
+  /** The response's Retry-After, when it names a number of seconds. */
+  retryAfterSeconds?: number;
   responseBody: string;
 }
 
@@ -89,5 +91,5 @@ export async function uploadFileToRootkey(
 
   const res = await fetch(url, init);
   const responseBody = await res.text();
-  return { status: res.status, responseBody };
+  return { status: res.status, responseBody, retryAfterSeconds: Number(res.headers?.get("retry-after")) || undefined };
 }

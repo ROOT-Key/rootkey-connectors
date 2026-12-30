@@ -38,6 +38,8 @@ export interface EnrichedMetadata {
 export interface UploadResult {
   status: number;
   responseBody: string;
+  /** The response's Retry-After, when it names a number of seconds. */
+  retryAfterSeconds?: number;
 }
 
 export function sanitizeFilename(name: string): string {
@@ -126,6 +128,7 @@ function postMultipart(
           resolve({
             status: res.statusCode ?? 0,
             responseBody: Buffer.concat(chunks).toString("utf-8"),
+            retryAfterSeconds: Number(res.headers?.["retry-after"]) || undefined,
           }),
         );
       },
